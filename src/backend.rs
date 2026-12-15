@@ -156,6 +156,19 @@ pub struct ProxyStats {
 }
 
 #[derive(Clone, Debug)]
+pub struct CreditPauseState {
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct CreditBaseline {
+    account: String,
+    remaining_credits: Option<u64>,
+    remaining_usd: f64,
+    credit_usd: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub version: String,
     pub port: u16,
@@ -166,6 +179,9 @@ pub struct Snapshot {
     pub config_path: String,
     pub token_source: TokenSource,
     pub signed_out: bool,
+    pub pause_on_credit_drop: bool,
+    pub discord_webhook_url: String,
+    pub credit_pause: Option<CreditPauseState>,
     pub account: Option<AccountInfo>,
     pub account_error: Option<String>,
     pub login: Option<LoginState>,
@@ -191,6 +207,9 @@ impl Snapshot {
             config_path: config_path.display().to_string(),
             token_source: source,
             signed_out: config.signed_out,
+            pause_on_credit_drop: config.pause_on_credit_drop,
+            discord_webhook_url: config.discord_webhook_url.clone(),
+            credit_pause: None,
             account: None,
             account_error: None,
             login: None,
@@ -224,6 +243,10 @@ pub enum Command {
     RegenerateApiKey,
     SetPort(u16),
     SetBaseUrl(String),
+    TogglePauseOnCreditDrop,
+    SetDiscordWebhook(String),
+    TestDiscordWebhook,
+    ResumeCreditGuard,
     SetVisible(bool),
 }
 
@@ -388,6 +411,11 @@ pub struct Runtime {
     login_commit: StdMutex<()>,
     turn_id: StdMutex<String>,
     rendered_ad_token: StdMutex<Option<String>>,
+    credit_baseline: StdMutex<Option<CreditBaseline>>,
+    credit_pause: StdMutex<Option<CreditPauseState>>,
+    last_completion: StdMutex<Option<String>>,
+    credit_check_queued: AtomicBool,
+    credit_check_running: AtomicBool,
     suppress_browser_open: bool,
     #[cfg(test)]
     opened_urls: StdMutex<Vec<String>>,
@@ -442,6 +470,11 @@ impl Runtime {
             login_commit: StdMutex::new(()),
             turn_id: StdMutex::new(uuid::Uuid::new_v4().to_string()),
             rendered_ad_token: StdMutex::new(None),
+            credit_baseline: StdMutex::new(None),
+            credit_pause: StdMutex::new(None),
+            last_completion: StdMutex::new(None),
+            credit_check_queued: AtomicBool::new(false),
+            credit_check_running: AtomicBool::new(false),
             suppress_browser_open: cfg!(test),
             #[cfg(test)]
             opened_urls: StdMutex::new(Vec::new()),
@@ -466,6 +499,46 @@ impl Runtime {
         self.config.read().unwrap().auto_ad
     }
 
+    pub fn pause_on_credit_drop(&self) -> bool {
+        self.config.read().unwrap().pause_on_credit_drop
+    }
+
+    pub fn credit_pause_reason(&self) -> Option<String> {
+        self.credit_pause
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.reason.clone())
+    }
+
+    pub fn note_completion_activity(&self, summary: &str) {
+        *self.last_completion.lock().unwrap() = Some(summary.to_string());
+    }
+
+    pub fn schedule_credit_check(self: &Arc<Self>) {
+        if !self.pause_on_credit_drop() || self.credit_pause_reason().is_some() {
+            return;
+        }
+        self.credit_check_queued.store(true, Ordering::SeqCst);
+        if self
+            .credit_check_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            while runtime.credit_check_queued.swap(false, Ordering::SeqCst) {
+                runtime.refresh_me().await;
+                if runtime.credit_pause_reason().is_some() {
+                    break;
+                }
+            }
+            runtime.credit_check_running.store(false, Ordering::SeqCst);
+        });
+    }
+
     pub fn session_id(&self) -> String {
         self.session_id.lock().unwrap().clone()
     }
@@ -475,6 +548,9 @@ impl Runtime {
         *self.session_account.lock().unwrap() = next_account;
         *self.rendered_ad_token.lock().unwrap() = None;
         *self.last_impression.lock().unwrap() = None;
+        *self.credit_baseline.lock().unwrap() = None;
+        *self.credit_pause.lock().unwrap() = None;
+        self.publish(|snapshot| snapshot.credit_pause = None);
     }
 
     fn ensure_session_for_token(&self, token: &str) {
@@ -575,18 +651,7 @@ impl Runtime {
     }
 
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
-        let entry = LogEntry {
-            time: Local::now().format("%H:%M:%S").to_string(),
-            level,
-            message: message.into(),
-        };
-        self.publish(|snapshot| {
-            snapshot.logs.push(entry);
-            if snapshot.logs.len() > 300 {
-                let excess = snapshot.logs.len() - 300;
-                snapshot.logs.drain(0..excess);
-            }
-        });
+        append_log(&self.snapshot, &self.notify, level, message.into());
     }
 
     fn update_config(&self, update: impl FnOnce(&mut AppConfig)) -> Result<AppConfig, String> {
@@ -607,6 +672,8 @@ impl Runtime {
             snapshot.ad_refresh_secs = next.ad_refresh_secs;
             snapshot.base_url = next.base_url.clone();
             snapshot.signed_out = next.signed_out;
+            snapshot.pause_on_credit_drop = next.pause_on_credit_drop;
+            snapshot.discord_webhook_url = next.discord_webhook_url.clone();
             snapshot.token_source =
                 auth::resolve_token(&next).map_or(TokenSource::None, |resolved| resolved.source);
         });
@@ -713,6 +780,7 @@ impl Runtime {
                     Ok(value) => {
                         let account = parse_account(&value, resolved.source);
                         let source = resolved.source;
+                        self.evaluate_credit_guard(&resolved.token, &account);
                         self.publish(|snapshot| {
                             snapshot.token_source = source;
                             snapshot.account = Some(account);
@@ -1339,6 +1407,108 @@ impl Runtime {
                     Err(error) => self.log(LogLevel::Error, error),
                 }
             }
+            Command::TogglePauseOnCreditDrop => {
+                let next_on = !self.pause_on_credit_drop();
+                match self.update_config(|config| config.pause_on_credit_drop = next_on) {
+                    Ok(config) => {
+                        if !config.pause_on_credit_drop {
+                            *self.credit_pause.lock().unwrap() = None;
+                            self.publish(|snapshot| snapshot.credit_pause = None);
+                        } else if let (Some(resolved), Some(account)) =
+                            (self.token(), self.snapshot.read().unwrap().account.clone())
+                        {
+                            *self.credit_baseline.lock().unwrap() = Some(CreditBaseline {
+                                account: auth::account_identity(&resolved.token),
+                                remaining_credits: account.remaining_credits,
+                                remaining_usd: account.remaining_usd,
+                                credit_usd: account.credit_usd,
+                            });
+                        }
+                        self.log(
+                            LogLevel::Info,
+                            if config.pause_on_credit_drop {
+                                "Credit guard enabled: router pauses if credits drop."
+                            } else {
+                                "Credit guard disabled."
+                            },
+                        );
+                    }
+                    Err(error) => self.log(LogLevel::Error, error),
+                }
+            }
+            Command::SetDiscordWebhook(raw) => {
+                let validated = match config::validate_discord_webhook(&raw) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        self.log(LogLevel::Error, error);
+                        return;
+                    }
+                };
+                match self.update_config(|config| config.discord_webhook_url = validated.clone()) {
+                    Ok(_) => {
+                        self.log(
+                            LogLevel::Info,
+                            if validated.is_empty() {
+                                "Discord webhook cleared."
+                            } else {
+                                "Discord webhook saved."
+                            },
+                        );
+                    }
+                    Err(error) => self.log(LogLevel::Error, error),
+                }
+            }
+            Command::TestDiscordWebhook => {
+                let webhook = self.config_snapshot().discord_webhook_url;
+                if webhook.trim().is_empty() {
+                    self.log(LogLevel::Warn, "Set and save a Discord webhook URL first.");
+                    return;
+                }
+                let client = self.no_redirect_http.clone();
+                let snapshot = self.snapshot.clone();
+                let notify = self.notify.clone();
+                let handle = self
+                    .snapshot
+                    .read()
+                    .unwrap()
+                    .account
+                    .as_ref()
+                    .map(|a| a.handle.clone())
+                    .unwrap_or_else(|| "not signed in".to_string());
+                tokio::spawn(async move {
+                    let payload = serde_json::json!({
+                        "username": "Freepi Router",
+                        "embeds": [{
+                            "title": "Freepi Router webhook test",
+                            "color": 6402031,
+                            "description": format!("Discord notifications are connected for account `@{handle}`."),
+                        }]
+                    });
+                    match send_discord_webhook(&client, &webhook, payload).await {
+                        Ok(()) => append_log(
+                            &snapshot,
+                            &notify,
+                            LogLevel::Info,
+                            "Discord test message sent.".to_string(),
+                        ),
+                        Err(error) => append_log(
+                            &snapshot,
+                            &notify,
+                            LogLevel::Warn,
+                            format!("Discord test failed: {error}"),
+                        ),
+                    }
+                });
+            }
+            Command::ResumeCreditGuard => {
+                *self.credit_pause.lock().unwrap() = None;
+                self.publish(|snapshot| snapshot.credit_pause = None);
+                self.log(LogLevel::Info, "Credit guard resumed.");
+                let runtime = self.clone();
+                tokio::spawn(async move {
+                    runtime.refresh_me().await;
+                });
+            }
             Command::SetVisible(visible) => {
                 let previous = self.visible.swap(visible, Ordering::SeqCst);
                 if previous != visible {
@@ -1629,6 +1799,166 @@ impl Runtime {
             }
         }
     }
+
+    fn evaluate_credit_guard(&self, token: &str, account: &AccountInfo) {
+        let identity = auth::account_identity(token);
+        let pause_enabled = self.pause_on_credit_drop();
+        let mut baseline_guard = self.credit_baseline.lock().unwrap();
+
+        let drop_detail = match baseline_guard.as_ref() {
+            Some(prev) if prev.account == identity => detect_credit_drop(prev, account),
+            _ => None,
+        };
+
+        let next_baseline = CreditBaseline {
+            account: identity,
+            remaining_credits: account.remaining_credits,
+            remaining_usd: account.remaining_usd,
+            credit_usd: account.credit_usd,
+        };
+
+        if let Some(detail) = drop_detail
+            && pause_enabled
+            && self.credit_pause.lock().unwrap().is_none()
+        {
+            let handle = account.handle.trim().trim_start_matches('@');
+            let reason = format!("@{handle}: {detail}");
+            *baseline_guard = Some(next_baseline);
+            drop(baseline_guard);
+
+            let pause = CreditPauseState {
+                reason: reason.clone(),
+            };
+            *self.credit_pause.lock().unwrap() = Some(pause.clone());
+            self.publish(|snapshot| snapshot.credit_pause = Some(pause));
+            self.log(
+                LogLevel::Warn,
+                format!("Credit guard paused router: {reason}."),
+            );
+
+            let webhook = self.config_snapshot().discord_webhook_url;
+            if !webhook.trim().is_empty() {
+                let client = self.no_redirect_http.clone();
+                let snapshot = self.snapshot.clone();
+                let notify = self.notify.clone();
+                let last_req = self
+                    .last_completion
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "Unknown / external".to_string());
+                let remaining_line = match (account.remaining_credits, account.allowance_credits) {
+                    (Some(left), Some(cap)) => {
+                        format!("{left} / {cap} (${:.2})", account.remaining_usd)
+                    }
+                    (Some(left), None) => format!("{left} (${:.2})", account.remaining_usd),
+                    (None, _) => format!("${:.2}", account.remaining_usd),
+                };
+                let wallet_line = format!("${:.2}", account.credit_usd);
+                let payload = serde_json::json!({
+                    "username": "Freepi Router",
+                    "embeds": [{
+                        "title": "FreePi credits dropped — Router paused",
+                        "color": 15158332,
+                        "description": format!("{reason}\nRouter forwarding is paused until you resume in Freepi Router."),
+                        "fields": [
+                            { "name": "Remaining today", "value": remaining_line, "inline": true },
+                            { "name": "Credit wallet", "value": wallet_line, "inline": true },
+                            { "name": "Last request", "value": last_req, "inline": false },
+                        ]
+                    }]
+                });
+                tokio::spawn(async move {
+                    match send_discord_webhook(&client, &webhook, payload).await {
+                        Ok(()) => append_log(
+                            &snapshot,
+                            &notify,
+                            LogLevel::Info,
+                            "Sent Discord credit-drop alert.".to_string(),
+                        ),
+                        Err(error) => append_log(
+                            &snapshot,
+                            &notify,
+                            LogLevel::Warn,
+                            format!("Discord alert failed: {error}"),
+                        ),
+                    }
+                });
+            }
+            return;
+        }
+
+        if self.credit_pause.lock().unwrap().is_none() {
+            *baseline_guard = Some(next_baseline);
+        }
+    }
+}
+
+fn detect_credit_drop(prev: &CreditBaseline, cur: &AccountInfo) -> Option<String> {
+    if let (Some(before), Some(after)) = (prev.remaining_credits, cur.remaining_credits) {
+        if after < before {
+            return Some(format!(
+                "Daily credits dropped from {before} to {after} (-{})",
+                before - after
+            ));
+        }
+    } else if cur.remaining_usd + 1e-6 < prev.remaining_usd {
+        return Some(format!(
+            "Daily balance dropped from ${:.4} to ${:.4} (-${:.4})",
+            prev.remaining_usd,
+            cur.remaining_usd,
+            prev.remaining_usd - cur.remaining_usd
+        ));
+    }
+    if cur.credit_usd + 1e-6 < prev.credit_usd {
+        return Some(format!(
+            "Credit wallet dropped from ${:.4} to ${:.4} (-${:.4})",
+            prev.credit_usd,
+            cur.credit_usd,
+            prev.credit_usd - cur.credit_usd
+        ));
+    }
+    None
+}
+
+fn append_log(
+    snapshot_lock: &RwLock<Snapshot>,
+    notify: &Sender<()>,
+    level: LogLevel,
+    message: String,
+) {
+    let entry = LogEntry {
+        time: Local::now().format("%H:%M:%S").to_string(),
+        level,
+        message,
+    };
+    {
+        let mut snapshot = snapshot_lock.write().unwrap();
+        snapshot.logs.push(entry);
+        if snapshot.logs.len() > 300 {
+            let excess = snapshot.logs.len() - 300;
+            snapshot.logs.drain(0..excess);
+        }
+    }
+    let _ = notify.try_send(());
+}
+
+async fn send_discord_webhook(
+    client: &reqwest::Client,
+    webhook_url: &str,
+    payload: Value,
+) -> Result<(), String> {
+    let response = client
+        .post(webhook_url)
+        .timeout(Duration::from_secs(10))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach Discord: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,6 +2225,8 @@ mod tests {
         ad_turn_id: Arc<StdMutex<Option<String>>>,
         impressions: Arc<AtomicUsize>,
         me_unauthorized: Arc<AtomicBool>,
+        remaining_credits: Arc<AtomicU64>,
+        discord_payloads: Arc<StdMutex<Vec<Value>>>,
         connect_starts: Arc<AtomicUsize>,
         connect_polls: Arc<AtomicUsize>,
         connect_start_status: StatusCode,
@@ -1920,6 +2252,8 @@ mod tests {
                 ad_turn_id: Arc::new(StdMutex::new(None)),
                 impressions: Arc::new(AtomicUsize::new(0)),
                 me_unauthorized: Arc::new(AtomicBool::new(false)),
+                remaining_credits: Arc::new(AtomicU64::new(4000)),
+                discord_payloads: Arc::new(StdMutex::new(Vec::new())),
                 connect_starts: Arc::new(AtomicUsize::new(0)),
                 connect_polls: Arc::new(AtomicUsize::new(0)),
                 connect_start_status: StatusCode::OK,
@@ -1952,7 +2286,16 @@ mod tests {
             .route("/auth/consent", post(fake_consent))
             .route("/auth/token", post(fake_token))
             .route("/auth/logout-all", post(fake_logout_all))
+            .route("/discord-webhook", post(fake_discord_webhook))
             .with_state(state)
+    }
+
+    async fn fake_discord_webhook(
+        State(state): State<Fake>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> StatusCode {
+        state.discord_payloads.lock().unwrap().push(body);
+        StatusCode::NO_CONTENT
     }
 
     async fn fake_connect_start(
@@ -2066,12 +2409,15 @@ mod tests {
             )
                 .into_response();
         }
+        let credits = state.remaining_credits.load(Ordering::SeqCst);
         axum::Json(serde_json::json!({
             "handle": "tester",
             "tier": "established",
             "remaining_usd_today": 2.5,
             "cap_usd_today": 5.0,
-            "credit_usd": 0.0
+            "credit_usd": 0.0,
+            "remaining_credits_today": credits,
+            "allowance_credits": 4000
         }))
         .into_response()
     }
@@ -2962,5 +3308,95 @@ mod tests {
         let _ = proxy.runtime.token();
         let session_b = proxy.runtime.session_id();
         assert_ne!(session_b, session_a);
+    }
+
+    #[tokio::test]
+    async fn credit_guard_pauses_and_notifies_discord_when_credits_drop() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        proxy
+            .runtime
+            .update_config(|c| {
+                c.pause_on_credit_drop = true;
+                c.discord_webhook_url = format!("{base}/discord-webhook");
+            })
+            .unwrap();
+
+        // Initial /me establishes baseline (4000) without pausing.
+        proxy.runtime.refresh_me().await;
+        assert!(proxy.runtime.credit_pause_reason().is_none());
+
+        // Simulate upstream billing after first completion.
+        fake.remaining_credits.store(3900, Ordering::SeqCst);
+        let client = reqwest::Client::new();
+        let first = client
+            .post(format!("{}/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&serde_json::json!({
+                "model": "particle",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let _ = first.bytes().await.unwrap();
+
+        // Post-response credit check trips the guard and sends the Discord webhook.
+        for _ in 0..40 {
+            if proxy.runtime.credit_pause_reason().is_some()
+                && !fake.discord_payloads.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let reason = proxy
+            .runtime
+            .credit_pause_reason()
+            .expect("credit guard paused");
+        assert!(reason.contains("4000 to 3900"));
+        assert!(reason.contains("-100"));
+
+        {
+            let webhooks = fake.discord_payloads.lock().unwrap();
+            assert_eq!(webhooks.len(), 1);
+            let text = webhooks[0].to_string();
+            assert!(text.contains("FreePi credits dropped"));
+            assert!(text.contains("OpenAI · particle"));
+        }
+
+        // Next completion must be blocked locally without reaching fake_chat.
+        let blocked = client
+            .post(format!("{}/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&serde_json::json!({
+                "model": "particle",
+                "messages": [{ "role": "user", "content": "second" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 429);
+        assert_eq!(fake.seen.lock().unwrap().len(), 1);
+
+        // Resuming unblocks forwarding.
+        proxy
+            .runtime
+            .clone()
+            .handle_command(Command::ResumeCreditGuard);
+        assert!(proxy.runtime.credit_pause_reason().is_none());
+        let resumed = client
+            .post(format!("{}/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&serde_json::json!({
+                "model": "particle",
+                "messages": [{ "role": "user", "content": "third" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resumed.status(), 200);
     }
 }

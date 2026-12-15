@@ -36,6 +36,11 @@ pub struct AppConfig {
     /// credentials (`FREEPI_TOKEN`, FreePi CLI credentials.json) are ignored so
     /// logout from this app is complete. A new app sign-in clears it.
     pub signed_out: bool,
+    /// When true, the router checks `/me` after completions and pauses forwarding
+    /// if the active account's credits decrease.
+    pub pause_on_credit_drop: bool,
+    /// Optional Discord incoming webhook URL used to alert when credits drop.
+    pub discord_webhook_url: String,
 }
 
 impl Default for AppConfig {
@@ -49,6 +54,8 @@ impl Default for AppConfig {
             token: String::new(),
             token_issuer: None,
             signed_out: false,
+            pause_on_credit_drop: false,
+            discord_webhook_url: String::new(),
         }
     }
 }
@@ -84,6 +91,38 @@ impl AppConfig {
         if !self.token.trim().is_empty() {
             self.signed_out = false;
         }
+        self.discord_webhook_url = self.discord_webhook_url.trim().to_string();
+    }
+}
+
+/// Validates a Discord incoming webhook URL. Empty clears the saved webhook.
+pub fn validate_discord_webhook(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        "Enter a valid Discord webhook URL (https://discord.com/api/webhooks/...).".to_string()
+    })?;
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if cfg!(test) && parsed.scheme() == "http" && (host == "127.0.0.1" || host == "localhost") {
+        return Ok(trimmed.to_string());
+    }
+    let allowed_host = matches!(
+        host.as_str(),
+        "discord.com" | "discordapp.com" | "ptb.discord.com" | "canary.discord.com"
+    );
+    let path = parsed.path();
+    let has_webhook_path = path
+        .strip_prefix("/api/webhooks/")
+        .is_some_and(|rest| !rest.trim_matches('/').is_empty());
+    if parsed.scheme() == "https" && allowed_host && has_webhook_path {
+        Ok(trimmed.to_string())
+    } else {
+        Err("Enter a valid Discord webhook URL (https://discord.com/api/webhooks/...).".to_string())
     }
 }
 
@@ -240,6 +279,7 @@ mod tests {
             token: String::new(),
             token_issuer: None,
             signed_out: false,
+            ..Default::default()
         };
         config.normalize();
         assert_eq!(config.port, DEFAULT_PORT);
@@ -296,5 +336,18 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn discord_webhook_validation_restricts_hosts_and_paths() {
+        assert_eq!(validate_discord_webhook("").unwrap(), "");
+        assert_eq!(
+            validate_discord_webhook("  https://discord.com/api/webhooks/123/abc  ").unwrap(),
+            "https://discord.com/api/webhooks/123/abc"
+        );
+        assert!(validate_discord_webhook("https://ptb.discord.com/api/webhooks/1/a").is_ok());
+        assert!(validate_discord_webhook("https://evil.example/api/webhooks/1/a").is_err());
+        assert!(validate_discord_webhook("http://discord.com/api/webhooks/1/a").is_err());
+        assert!(validate_discord_webhook("https://discord.com/channels/1").is_err());
     }
 }

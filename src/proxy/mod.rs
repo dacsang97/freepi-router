@@ -418,6 +418,8 @@ async fn chat_completions(
                     }
                 }
             } else {
+                let prefix = format_request_prefix("OpenAI", &model, stream_requested);
+                runtime.note_completion_activity(&prefix);
                 log_upstream_ok(
                     &runtime,
                     "OpenAI",
@@ -426,7 +428,7 @@ async fn chat_completions(
                     status,
                     started.elapsed(),
                 );
-                upstream.into_openai_response()
+                upstream.into_openai_response_guarded(runtime)
             }
         }
         Err(error) => {
@@ -603,6 +605,8 @@ async fn messages(
             .to_ascii_lowercase()
             .contains("text/event-stream")
     {
+        let prefix = format_request_prefix("Anthropic", &model, true);
+        runtime.note_completion_activity(&prefix);
         log_upstream_ok(
             &runtime,
             "Anthropic",
@@ -611,7 +615,7 @@ async fn messages(
             status,
             started.elapsed(),
         );
-        let bytes = upstream.into_byte_stream();
+        let bytes = upstream.into_guarded_byte_stream(runtime);
         return anthropic_stream_response(model, input_estimate, bytes);
     }
 
@@ -650,6 +654,9 @@ async fn messages(
     };
     match anthropic::openai_response_to_anthropic(&response, &model) {
         Ok(response) => {
+            let prefix = format_request_prefix("Anthropic", &model, false);
+            runtime.note_completion_activity(&prefix);
+            runtime.schedule_credit_check();
             log_upstream_ok(&runtime, "Anthropic", &model, false, 200, started.elapsed());
             json_response(200, response)
         }

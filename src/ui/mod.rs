@@ -10,6 +10,7 @@ use crate::{
         AccountInfo, Backend, Command, LogEntry, LogLevel, LoginMethod, LoginState, ModelInfo,
         ServerStatus, Snapshot, format_interval,
     },
+    config,
     text_input::TextInput,
 };
 use chrono::Local;
@@ -449,6 +450,7 @@ pub struct RouterView {
     clients: clients::ClientsState,
     port_input: Entity<TextInput>,
     base_url_input: Entity<TextInput>,
+    webhook_input: Entity<TextInput>,
     model_search: Entity<TextInput>,
     _events: Task<()>,
     _clock: Task<()>,
@@ -491,6 +493,13 @@ impl RouterView {
         let port_input = cx.new(|cx| TextInput::new(cx, snapshot.port.to_string(), "8787"));
         let base_url_input =
             cx.new(|cx| TextInput::new(cx, snapshot.base_url.clone(), "https://api.freepi.ai"));
+        let webhook_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                snapshot.discord_webhook_url.clone(),
+                "https://discord.com/api/webhooks/...",
+            )
+        });
         let model_search = cx.new(|cx| TextInput::new(cx, "", "Search models"));
         // The model picker filters as you type, so repaint on every edit.
         cx.observe(&model_search, |_, _, cx| cx.notify()).detach();
@@ -503,6 +512,7 @@ impl RouterView {
             clients: clients::ClientsState::default(),
             port_input,
             base_url_input,
+            webhook_input,
             model_search,
             _events: events,
             _clock: clock,
@@ -1219,6 +1229,37 @@ impl RouterView {
             .flex()
             .flex_col()
             .gap_5()
+            .when_some(snap.credit_pause.clone(), |this, pause| {
+                this.child(group(
+                    "Credit guard paused",
+                    None,
+                    vec![
+                        notice(pause.reason, C_WARN),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .child(
+                                button(
+                                    "home-resume-credit-guard",
+                                    "Resume router",
+                                    ButtonKind::Primary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.send(
+                                            Command::ResumeCreditGuard,
+                                            Some("Router resumed"),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ],
+                ))
+            })
             .child(self.render_account(snap, cx))
             .child(self.render_connect(snap, cx))
     }
@@ -1251,6 +1292,21 @@ impl RouterView {
             );
         } else {
             self.toast("Enter a valid http(s) server URL", cx);
+        }
+    }
+
+    fn apply_webhook(&mut self, cx: &mut Context<Self>) {
+        let raw = self.webhook_input.read(cx).value();
+        match config::validate_discord_webhook(&raw) {
+            Ok(url) => {
+                let msg = if url.is_empty() {
+                    "Discord webhook cleared"
+                } else {
+                    "Discord webhook saved"
+                };
+                self.send(Command::SetDiscordWebhook(url), Some(msg), cx);
+            }
+            Err(error) => self.toast(error, cx),
         }
     }
 
@@ -1334,6 +1390,69 @@ impl RouterView {
         }
         let ads = group("Ads", None, ad_rows);
 
+        let has_webhook = !snap.discord_webhook_url.trim().is_empty();
+        let mut guard_rows = vec![
+            row(
+                "Pause on credit drop",
+                Some(
+                    "Checks /me after completions and stops forwarding if credits drop."
+                        .to_string(),
+                ),
+            )
+            .child(
+                switch("settings-credit-guard", snap.pause_on_credit_drop).on_click(cx.listener(
+                    |this, _, _, cx| this.send(Command::TogglePauseOnCreditDrop, None, cx),
+                )),
+            ),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(12.))
+                .py(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(self.webhook_input.clone()),
+                )
+                .child(
+                    button("settings-apply-webhook", "Save", ButtonKind::Secondary)
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_webhook(cx))),
+                )
+                .when(has_webhook, |this| {
+                    this.child(
+                        button("settings-test-webhook", "Test", ButtonKind::Secondary).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.send(
+                                    Command::TestDiscordWebhook,
+                                    Some("Sending Discord test…"),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+                }),
+        ];
+        if let Some(pause) = &snap.credit_pause {
+            guard_rows.push(notice(pause.reason.clone(), C_WARN));
+            guard_rows.push(
+                div().flex().items_center().px(px(12.)).py(px(8.)).child(
+                    button(
+                        "settings-resume-credit-guard",
+                        "Resume router",
+                        ButtonKind::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send(Command::ResumeCreditGuard, Some("Router resumed"), cx);
+                    })),
+                ),
+            );
+        }
+        let credit_guard = group("Credit guard", None, guard_rows).child(caption(
+            "Discord webhook URL is stored locally (0600) and never logged. Clear and Save to remove.",
+        ));
+
         let server = group(
             "FreePi server",
             None,
@@ -1409,6 +1528,7 @@ impl RouterView {
             .gap_5()
             .child(router)
             .child(ads)
+            .child(credit_guard)
             .child(server)
             .child(models)
             .child(about)

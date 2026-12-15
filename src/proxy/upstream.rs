@@ -69,6 +69,17 @@ impl Upstream {
         }
     }
 
+    pub fn into_guarded_byte_stream(
+        self,
+        runtime: Arc<Runtime>,
+    ) -> BoxStream<'static, Result<Bytes, io::Error>> {
+        CreditCheckStream {
+            inner: self.into_byte_stream(),
+            runtime,
+        }
+        .boxed()
+    }
+
     pub async fn into_bytes(self) -> Result<Bytes, String> {
         match self {
             Self::Live(response) => response
@@ -88,10 +99,22 @@ impl Upstream {
 
     /// Pass-through response for the OpenAI-compatible endpoint.
     pub fn into_openai_response(self) -> axum::response::Response {
+        self.build_openai_response(None)
+    }
+
+    pub fn into_openai_response_guarded(self, runtime: Arc<Runtime>) -> axum::response::Response {
+        self.build_openai_response(Some(runtime))
+    }
+
+    fn build_openai_response(self, guard: Option<Arc<Runtime>>) -> axum::response::Response {
         let status = self.status();
         let content_type = self.content_type();
         let retry_after = self.retry_after();
-        let body = axum::body::Body::from_stream(self.into_byte_stream());
+        let stream = match guard {
+            Some(runtime) => self.into_guarded_byte_stream(runtime),
+            None => self.into_byte_stream(),
+        };
+        let body = axum::body::Body::from_stream(stream);
         let mut builder = axum::response::Response::builder().status(status);
         if let Some(content_type) = content_type {
             builder = builder.header(CONTENT_TYPE, content_type);
@@ -102,6 +125,28 @@ impl Upstream {
         builder
             .body(body)
             .expect("streaming response builder is valid")
+    }
+}
+
+struct CreditCheckStream {
+    inner: BoxStream<'static, Result<Bytes, io::Error>>,
+    runtime: Arc<Runtime>,
+}
+
+impl futures_util::Stream for CreditCheckStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for CreditCheckStream {
+    fn drop(&mut self) {
+        self.runtime.schedule_credit_check();
     }
 }
 
@@ -208,6 +253,13 @@ pub async fn send_upstream(
     runtime: &Arc<Runtime>,
     mut body: Value,
 ) -> Result<Upstream, ProxyError> {
+    if let Some(reason) = runtime.credit_pause_reason() {
+        return Err(ProxyError::new(
+            429,
+            format!("Router paused by Credit Guard: {reason}. Resume in Freepi Router."),
+            "credit_guard_paused",
+        ));
+    }
     let Some(resolved) = runtime.token() else {
         return Err(ProxyError::new(
             401,
