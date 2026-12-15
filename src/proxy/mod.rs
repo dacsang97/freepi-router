@@ -22,6 +22,7 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use serde_json::{Value, json};
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct ProxyError {
@@ -209,6 +210,58 @@ fn error_message(bytes: &Bytes) -> String {
     }
 }
 
+fn format_request_prefix(proto: &str, model: &str, stream: bool) -> String {
+    let model = model.trim();
+    match (model.is_empty(), stream) {
+        (true, false) => proto.to_string(),
+        (true, true) => format!("{proto} (stream)"),
+        (false, false) => format!("{proto} · {model}"),
+        (false, true) => format!("{proto} · {model} (stream)"),
+    }
+}
+
+fn log_upstream_ok(
+    runtime: &Runtime,
+    proto: &str,
+    model: &str,
+    stream: bool,
+    status: u16,
+    elapsed: Duration,
+) {
+    runtime.log(
+        LogLevel::Info,
+        format!(
+            "{} · HTTP {status} ({}ms)",
+            format_request_prefix(proto, model, stream),
+            elapsed.as_millis()
+        ),
+    );
+}
+
+fn log_upstream_error(
+    runtime: &Runtime,
+    proto: &str,
+    model: &str,
+    stream: bool,
+    status: u16,
+    detail: &str,
+    elapsed: Duration,
+) {
+    let level = if status >= 500 {
+        LogLevel::Error
+    } else {
+        LogLevel::Warn
+    };
+    runtime.log(
+        level,
+        format!(
+            "{} failed (HTTP {status}, {}ms): {detail}",
+            format_request_prefix(proto, model, stream),
+            elapsed.as_millis()
+        ),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // OpenAI-compatible endpoints
 // ---------------------------------------------------------------------------
@@ -265,49 +318,128 @@ async fn chat_completions(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if !authorized(&runtime, &headers) {
+        runtime.log(
+            LogLevel::Warn,
+            "OpenAI request rejected (HTTP 401): Invalid router API key.",
+        );
         return openai_error(401, "Invalid router API key.", "auth_error");
     }
+    let started = Instant::now();
     runtime.record_request(RequestKind::OpenAi);
     let body = match body {
         Ok(body) => body,
         Err(rejection) => {
             runtime.record_error();
-            return openai_error(
-                rejection.status().as_u16(),
-                rejection_message(&rejection),
-                "invalid_request",
+            let status = rejection.status().as_u16();
+            let message = rejection_message(&rejection);
+            log_upstream_error(
+                &runtime,
+                "OpenAI",
+                "",
+                false,
+                status,
+                &message,
+                started.elapsed(),
             );
+            return openai_error(status, message, "invalid_request");
         }
     };
     let value: Value = match serde_json::from_slice(&body) {
         Ok(Value::Object(value)) => Value::Object(value),
         Ok(_) => {
             runtime.record_error();
-            return openai_error(
+            let message = "The request body must be a JSON object.";
+            log_upstream_error(
+                &runtime,
+                "OpenAI",
+                "",
+                false,
                 400,
-                "The request body must be a JSON object.",
-                "invalid_request",
+                message,
+                started.elapsed(),
             );
+            return openai_error(400, message, "invalid_request");
         }
         Err(error) => {
             runtime.record_error();
-            return openai_error(
+            let message = format!("Invalid JSON body: {error}");
+            log_upstream_error(
+                &runtime,
+                "OpenAI",
+                "",
+                false,
                 400,
-                format!("Invalid JSON body: {error}"),
-                "invalid_request",
+                &message,
+                started.elapsed(),
             );
+            return openai_error(400, message, "invalid_request");
         }
     };
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let stream_requested = value
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     match upstream::send_upstream(&runtime, value).await {
         Ok(upstream) => {
-            if upstream.status() >= 400 {
+            let status = upstream.status();
+            if status >= 400 {
                 runtime.record_error();
+                match upstream.into_buffered().await {
+                    Ok(buffered) => {
+                        let message = error_message(buffered.body());
+                        log_upstream_error(
+                            &runtime,
+                            "OpenAI",
+                            &model,
+                            stream_requested,
+                            buffered.status,
+                            &message,
+                            started.elapsed(),
+                        );
+                        upstream::Upstream::Buffered(buffered).into_openai_response()
+                    }
+                    Err(error) => {
+                        log_upstream_error(
+                            &runtime,
+                            "OpenAI",
+                            &model,
+                            stream_requested,
+                            error.status,
+                            &error.message,
+                            started.elapsed(),
+                        );
+                        openai_error(error.status, &error.message, error.kind)
+                    }
+                }
+            } else {
+                log_upstream_ok(
+                    &runtime,
+                    "OpenAI",
+                    &model,
+                    stream_requested,
+                    status,
+                    started.elapsed(),
+                );
+                upstream.into_openai_response()
             }
-            upstream.into_openai_response()
         }
         Err(error) => {
             runtime.record_error();
+            log_upstream_error(
+                &runtime,
+                "OpenAI",
+                &model,
+                stream_requested,
+                error.status,
+                &error.message,
+                started.elapsed(),
+            );
             openai_error(error.status, &error.message, error.kind)
         }
     }
@@ -323,19 +455,30 @@ async fn messages(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if !authorized(&runtime, &headers) {
+        runtime.log(
+            LogLevel::Warn,
+            "Anthropic request rejected (HTTP 401): Invalid router API key.",
+        );
         return anthropic_error(401, "Invalid router API key.", "authentication_error");
     }
+    let started = Instant::now();
     runtime.record_request(RequestKind::Anthropic);
     let body = match body {
         Ok(body) => body,
         Err(rejection) => {
             runtime.record_error();
             let status = rejection.status().as_u16();
-            return anthropic_error(
+            let message = rejection_message(&rejection);
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                "",
+                false,
                 status,
-                rejection_message(&rejection),
-                anthropic_error_type(status),
+                &message,
+                started.elapsed(),
             );
+            return anthropic_error(status, message, anthropic_error_type(status));
         }
     };
 
@@ -343,19 +486,31 @@ async fn messages(
         Ok(Value::Object(value)) => Value::Object(value),
         Ok(_) => {
             runtime.record_error();
-            return anthropic_error(
+            let message = "The request body must be a JSON object.";
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                "",
+                false,
                 400,
-                "The request body must be a JSON object.",
-                "invalid_request_error",
+                message,
+                started.elapsed(),
             );
+            return anthropic_error(400, message, "invalid_request_error");
         }
         Err(error) => {
             runtime.record_error();
-            return anthropic_error(
+            let message = format!("Invalid JSON body: {error}");
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                "",
+                false,
                 400,
-                format!("Invalid JSON body: {error}"),
-                "invalid_request_error",
+                &message,
+                started.elapsed(),
             );
+            return anthropic_error(400, message, "invalid_request_error");
         }
     };
 
@@ -373,6 +528,15 @@ async fn messages(
         Ok(value) => value,
         Err(error) => {
             runtime.record_error();
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                &requested_model,
+                stream_requested,
+                400,
+                &error,
+                started.elapsed(),
+            );
             return anthropic_error(400, error, "invalid_request_error");
         }
     };
@@ -393,6 +557,15 @@ async fn messages(
         Ok(upstream) => upstream,
         Err(error) => {
             runtime.record_error();
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                &model,
+                stream_requested,
+                error.status,
+                &error.message,
+                started.elapsed(),
+            );
             return anthropic_error(
                 error.status,
                 &error.message,
@@ -406,9 +579,14 @@ async fn messages(
         let retry_after = upstream.retry_after();
         let bytes = upstream.into_bytes().await.unwrap_or_default();
         let message = error_message(&bytes);
-        runtime.log(
-            LogLevel::Warn,
-            format!("Anthropic request failed (HTTP {status}): {message}"),
+        log_upstream_error(
+            &runtime,
+            "Anthropic",
+            &model,
+            stream_requested,
+            status,
+            &message,
+            started.elapsed(),
         );
         let mut response = anthropic_error(status, message, anthropic_error_type(status));
         if let Some(value) = retry_after
@@ -425,6 +603,14 @@ async fn messages(
             .to_ascii_lowercase()
             .contains("text/event-stream")
     {
+        log_upstream_ok(
+            &runtime,
+            "Anthropic",
+            &model,
+            true,
+            status,
+            started.elapsed(),
+        );
         let bytes = upstream.into_byte_stream();
         return anthropic_stream_response(model, input_estimate, bytes);
     }
@@ -433,6 +619,15 @@ async fn messages(
         Ok(bytes) => bytes,
         Err(error) => {
             runtime.record_error();
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                &model,
+                false,
+                502,
+                &error,
+                started.elapsed(),
+            );
             return anthropic_error(502, error, "api_error");
         }
     };
@@ -440,17 +635,35 @@ async fn messages(
         Ok(value) => value,
         Err(error) => {
             runtime.record_error();
-            return anthropic_error(
+            let message = format!("FreePi returned a non-JSON reply: {error}");
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                &model,
+                false,
                 502,
-                format!("FreePi returned a non-JSON reply: {error}"),
-                "api_error",
+                &message,
+                started.elapsed(),
             );
+            return anthropic_error(502, message, "api_error");
         }
     };
     match anthropic::openai_response_to_anthropic(&response, &model) {
-        Ok(response) => json_response(200, response),
+        Ok(response) => {
+            log_upstream_ok(&runtime, "Anthropic", &model, false, 200, started.elapsed());
+            json_response(200, response)
+        }
         Err(error) => {
             runtime.record_error();
+            log_upstream_error(
+                &runtime,
+                "Anthropic",
+                &model,
+                false,
+                502,
+                &error,
+                started.elapsed(),
+            );
             anthropic_error(502, error, "api_error")
         }
     }

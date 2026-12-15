@@ -26,10 +26,16 @@ pub enum Upstream {
 }
 
 pub struct Buffered {
-    status: u16,
+    pub(crate) status: u16,
     content_type: Option<String>,
     retry_after: Option<String>,
     body: Bytes,
+}
+
+impl Buffered {
+    pub fn body(&self) -> &Bytes {
+        &self.body
+    }
 }
 
 impl Upstream {
@@ -70,6 +76,13 @@ impl Upstream {
                 .await
                 .map_err(|e| format!("Could not read the FreePi response: {e}")),
             Self::Buffered(buffered) => Ok(buffered.body),
+        }
+    }
+
+    pub async fn into_buffered(self) -> Result<Buffered, ProxyError> {
+        match self {
+            Self::Live(response) => buffer(response).await,
+            Self::Buffered(buffered) => Ok(buffered),
         }
     }
 
@@ -168,6 +181,29 @@ async fn send_chat(
         })
 }
 
+fn omit_image_inputs(body: &mut Value) -> usize {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut omitted = 0;
+    for message in messages {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            let kind = part.get("type").and_then(Value::as_str);
+            if matches!(kind, Some("image_url" | "input_image" | "image")) {
+                *part = serde_json::json!({
+                    "type": "text",
+                    "text": "[image omitted: image input is not available for this FreePi account]",
+                });
+                omitted += 1;
+            }
+        }
+    }
+    omitted
+}
+
 pub async fn send_upstream(
     runtime: &Arc<Runtime>,
     mut body: Value,
@@ -182,6 +218,7 @@ pub async fn send_upstream(
     let token = resolved.token;
     let version = runtime.version().await;
     let mut ads_retried = false;
+    let mut image_omitted_retried = false;
     let mut capacity_ad_retried = false;
     let mut capacity_fallback = false;
     let mut reset_retried = false;
@@ -205,6 +242,19 @@ pub async fn send_upstream(
                     runtime.log(
                         LogLevel::Ad,
                         "Upstream asked for an ad; refreshed and retried.",
+                    );
+                    continue;
+                }
+            }
+            if text.contains("image_input_not_allowed") && !image_omitted_retried {
+                let omitted = omit_image_inputs(&mut body);
+                if omitted > 0 {
+                    image_omitted_retried = true;
+                    runtime.log(
+                        LogLevel::Warn,
+                        format!(
+                            "FreePi refused image input ({omitted} image(s) omitted; account needs GitHub >= 7 days or credits); retried text-only."
+                        ),
                     );
                     continue;
                 }

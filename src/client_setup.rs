@@ -176,7 +176,13 @@ impl SetupInput<'_> {
         Value::Array(
             self.models
                 .iter()
-                .map(|(id, name)| json!({ "id": id, "name": name }))
+                .map(|(id, name)| {
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "input": ["text"],
+                    })
+                })
                 .collect(),
         )
     }
@@ -280,6 +286,7 @@ fn oh_my_pi(input: &SetupInput) -> Vec<Snippet> {
         "apiKey": input.api_key,
         "api": "openai-completions",
         "authHeader": true,
+        "compat": { "supportsDeveloperRole": false },
         "models": input.model_list(),
     });
     vec![
@@ -365,6 +372,7 @@ mod tests {
         assert_eq!(freepi["baseUrl"], "http://127.0.0.1:8787/v1");
         assert_eq!(freepi["api"], "openai-completions");
         assert_eq!(freepi["models"][1]["id"], "q\"x");
+        assert_eq!(freepi["models"][1]["input"], json!(["text"]));
         let settings: Value = serde_json::from_str(&snippets[1].body).unwrap();
         assert_eq!(settings["defaultProvider"], "freepi");
         assert_eq!(settings["defaultModel"], "particle");
@@ -378,7 +386,9 @@ mod tests {
         let freepi = &provider["providers"]["freepi"];
         assert_eq!(freepi["baseUrl"], "http://127.0.0.1:8787/v1");
         assert_eq!(freepi["authHeader"], true);
+        assert_eq!(freepi["compat"]["supportsDeveloperRole"], false);
         assert_eq!(freepi["models"][1]["name"], "✨ Qwen: \"4\"");
+        assert_eq!(freepi["models"][1]["input"], json!(["text"]));
         let roles: Value = yaml_serde::from_str(&snippets[1].body).unwrap();
         assert_eq!(roles["modelRoles"]["smol"], "freepi/spark");
     }

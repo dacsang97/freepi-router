@@ -1867,6 +1867,8 @@ mod tests {
         token_polls: Arc<AtomicUsize>,
         consent_version: Arc<StdMutex<Option<String>>>,
         truncate_stream: Arc<AtomicBool>,
+        forbid_image_input: Arc<AtomicBool>,
+        chat_error: Arc<StdMutex<Option<(StatusCode, Value)>>>,
         logout_calls: Arc<AtomicUsize>,
         logout_auth: Arc<StdMutex<Option<String>>>,
     }
@@ -1890,6 +1892,8 @@ mod tests {
                 token_polls: Arc::new(AtomicUsize::new(0)),
                 consent_version: Arc::new(StdMutex::new(None)),
                 truncate_stream: Arc::new(AtomicBool::new(false)),
+                forbid_image_input: Arc::new(AtomicBool::new(false)),
+                chat_error: Arc::new(StdMutex::new(None)),
                 logout_calls: Arc::new(AtomicUsize::new(0)),
                 logout_auth: Arc::new(StdMutex::new(None)),
             }
@@ -2061,6 +2065,37 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({
                     "error": { "message": "ads_required", "type": "free_pi_error" }
+                })),
+            )
+                .into_response();
+        }
+        if let Some((status, error_body)) = state.chat_error.lock().unwrap().clone() {
+            return (status, axum::Json(error_body)).into_response();
+        }
+        if state.forbid_image_input.load(Ordering::SeqCst)
+            && body
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m.get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|p| {
+                                    p.get("type").and_then(Value::as_str) == Some("image_url")
+                                })
+                            })
+                    })
+                })
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "message": "image input is not available for this account",
+                        "type": "free_pi_error",
+                        "param": "image_input_not_allowed"
+                    }
                 })),
             )
                 .into_response();
@@ -2754,6 +2789,106 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("Sign in again")
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_activity_and_errors_appear_in_log() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        let client = reqwest::Client::new();
+
+        let ok = client
+            .post(format!("{}/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&serde_json::json!({
+                "model": "particle",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+
+        *fake.chat_error.lock().unwrap() = Some((
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": {
+                    "message": "image input is not available for this account",
+                    "type": "free_pi_error",
+                    "param": "image_input_not_allowed"
+                }
+            }),
+        ));
+        let err = client
+            .post(format!("{}/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&serde_json::json!({
+                "model": "particle",
+                "messages": [{ "role": "user", "content": "see image" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(err.status(), 403);
+        let body: Value = err.json().await.unwrap();
+        assert_eq!(body["error"]["param"], "image_input_not_allowed");
+
+        let snapshot = proxy.runtime.snapshot.read().unwrap();
+        let messages: Vec<&str> = snapshot
+            .logs
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("OpenAI · particle · HTTP 200")),
+            "missing success activity in log: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("OpenAI · particle failed (HTTP 403")
+                    && m.contains("image input is not available for this account")
+            }),
+            "missing 403 error in log: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn image_input_not_allowed_omits_images_and_retries_once() {
+        let fake = Fake::new();
+        fake.forbid_image_input.store(true, Ordering::SeqCst);
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        let client = reqwest::Client::new();
+
+        let response = client
+            .post(format!("{}/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&serde_json::json!({
+                "model": "particle",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "describe this" },
+                        { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(fake.seen.lock().unwrap().len(), 2);
+
+        let snapshot = proxy.runtime.snapshot.read().unwrap();
+        assert!(
+            snapshot
+                .logs
+                .iter()
+                .any(|entry| entry.message.contains("1 image(s) omitted"))
         );
     }
 }
