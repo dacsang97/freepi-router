@@ -24,6 +24,24 @@ const QUIT_KEY: &str = "cmd-q";
 #[cfg(not(target_os = "macos"))]
 const QUIT_KEY: &str = "ctrl-q";
 
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    const ICON_BYTES: &[u8] = include_bytes!("../assets/app-icon.png");
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(ICON_BYTES);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    unsafe { app.setApplicationIconImage(Some(&image)) };
+}
+
 fn main() {
     let backend = Arc::new(backend::Backend::start());
 
@@ -31,6 +49,8 @@ fn main() {
         .with_assets(assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            set_macos_dock_icon();
             cx.set_menus([Menu::new("Freepi Router").items([MenuItem::action("Quit", Quit)])]);
             cx.bind_keys([KeyBinding::new(QUIT_KEY, Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
