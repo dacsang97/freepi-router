@@ -1,0 +1,7 @@
+Icons, taken from the herdr-app icon set.
+
+claude.svg      LobeHub icons (MIT), see LICENSE-LobeHub.txt. Claude is a trademark of Anthropic.
+pi.svg, omp.svg Marks of pi and oh-my-pi (MIT), see LICENSE-oh-my-pi.txt.
+everything else Lucide (https://lucide.dev), ISC, see LICENSE-Lucide.txt.
+
+GPUI draws these as single-color masks tinted by the text color.

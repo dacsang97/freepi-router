@@ -1,0 +1,39 @@
+[package]
+name = "freepi-router"
+version = "0.1.0"
+edition = "2024"
+description = "A local FreePi router with a GPUI desktop ad console and OpenAI/Anthropic-compatible endpoints."
+license = "MIT AND Apache-2.0"
+rust-version = "1.89"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+base64 = "0.22"
+axum = "0.8"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+iana-time-zone = "0.1"
+open = "5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+uuid = { version = "1", features = ["v4"] }
+unicode-segmentation = "1"
+yaml_serde = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 0
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

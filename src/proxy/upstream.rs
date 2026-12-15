@@ -1,0 +1,265 @@
+//! Shared upstream call used by both protocol front-ends.
+//!
+//! FreePi has one account-level completion slot and requires an ad impression
+//! before free completions succeed. The retry rules mirror `freepi-bridge`:
+//! recover once from `403 ads_required`, `409 concurrent_session`,
+//! `409 model_at_capacity`, and transient `502/503` responses.
+
+use super::ProxyError;
+use crate::backend::{LogLevel, Runtime};
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use bytes::Bytes;
+use futures_util::stream::{self, BoxStream};
+use futures_util::{StreamExt, TryStreamExt};
+use serde_json::Value;
+use std::{io, sync::Arc, time::Duration};
+
+/// FreePi's own bridge waits up to 180 s for upstream response headers before
+/// giving up. Long generations may stream for much longer once headers arrive.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Error responses are buffered for retry inspection; bound that read too.
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub enum Upstream {
+    Live(reqwest::Response),
+    Buffered(Buffered),
+}
+
+pub struct Buffered {
+    status: u16,
+    content_type: Option<String>,
+    retry_after: Option<String>,
+    body: Bytes,
+}
+
+impl Upstream {
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::Live(response) => response.status().as_u16(),
+            Self::Buffered(buffered) => buffered.status,
+        }
+    }
+
+    pub fn content_type(&self) -> Option<String> {
+        match self {
+            Self::Live(response) => header_string(response.headers(), CONTENT_TYPE.as_str()),
+            Self::Buffered(buffered) => buffered.content_type.clone(),
+        }
+    }
+
+    pub fn retry_after(&self) -> Option<String> {
+        match self {
+            Self::Live(response) => header_string(response.headers(), RETRY_AFTER.as_str()),
+            Self::Buffered(buffered) => buffered.retry_after.clone(),
+        }
+    }
+
+    /// Convert to a stream that can be handed to `Body::from_stream`. This is
+    /// used by the OpenAI passthrough and by the Anthropic SSE translator.
+    pub fn into_byte_stream(self) -> BoxStream<'static, Result<Bytes, io::Error>> {
+        match self {
+            Self::Live(response) => response.bytes_stream().map_err(io::Error::other).boxed(),
+            Self::Buffered(buffered) => stream::once(async move { Ok(buffered.body) }).boxed(),
+        }
+    }
+
+    pub async fn into_bytes(self) -> Result<Bytes, String> {
+        match self {
+            Self::Live(response) => response
+                .bytes()
+                .await
+                .map_err(|e| format!("Could not read the FreePi response: {e}")),
+            Self::Buffered(buffered) => Ok(buffered.body),
+        }
+    }
+
+    /// Pass-through response for the OpenAI-compatible endpoint.
+    pub fn into_openai_response(self) -> axum::response::Response {
+        let status = self.status();
+        let content_type = self.content_type();
+        let retry_after = self.retry_after();
+        let body = axum::body::Body::from_stream(self.into_byte_stream());
+        let mut builder = axum::response::Response::builder().status(status);
+        if let Some(content_type) = content_type {
+            builder = builder.header(CONTENT_TYPE, content_type);
+        }
+        if let Some(retry_after) = retry_after {
+            builder = builder.header(RETRY_AFTER, retry_after);
+        }
+        builder
+            .body(body)
+            .expect("streaming response builder is valid")
+    }
+}
+
+fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+async fn buffer(response: reqwest::Response) -> Result<Buffered, ProxyError> {
+    let status = response.status().as_u16();
+    let content_type = header_string(response.headers(), CONTENT_TYPE.as_str());
+    let retry_after = header_string(response.headers(), RETRY_AFTER.as_str());
+    let body = tokio::time::timeout(ERROR_BODY_TIMEOUT, response.bytes())
+        .await
+        .map_err(|_| {
+            ProxyError::new(
+                504,
+                "FreePi timed out while sending its error response.",
+                "timeout_error",
+            )
+        })?
+        .map_err(|e| {
+            ProxyError::new(
+                502,
+                format!("Could not read the FreePi reply: {e}"),
+                "upstream_error",
+            )
+        })?;
+    Ok(Buffered {
+        status,
+        content_type,
+        retry_after,
+        body,
+    })
+}
+
+async fn send_chat(
+    runtime: &Arc<Runtime>,
+    token: &str,
+    version: &str,
+    body: &Value,
+) -> Result<reqwest::Response, ProxyError> {
+    let request = runtime
+        .http()
+        .post(format!("{}/v1/chat/completions", runtime.base_url()))
+        .bearer_auth(token)
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-client-version", version)
+        .header("x-session-id", runtime.session_id())
+        .header("x-turn-id", uuid::Uuid::new_v4().to_string())
+        // Explicitly opt out of FreePi retaining the latest prompt/reply
+        // pair for inline ads. The router serves arbitrary client
+        // conversations and never forwards their text to the ad service.
+        .header("x-ad-context", "none")
+        .json(body);
+
+    tokio::time::timeout(HEADER_TIMEOUT, request.send())
+        .await
+        .map_err(|_| {
+            ProxyError::new(
+                504,
+                "FreePi did not answer within 180 seconds.",
+                "timeout_error",
+            )
+        })?
+        .map_err(|e| {
+            ProxyError::new(
+                502,
+                format!("Could not reach FreePi: {e}"),
+                "upstream_error",
+            )
+        })
+}
+
+pub async fn send_upstream(
+    runtime: &Arc<Runtime>,
+    mut body: Value,
+) -> Result<Upstream, ProxyError> {
+    let Some(resolved) = runtime.token() else {
+        return Err(ProxyError::new(
+            401,
+            "No FreePi account is signed in. Sign in from the app or set FREEPI_TOKEN.",
+            "auth_error",
+        ));
+    };
+    let token = resolved.token;
+    let version = runtime.version().await;
+    let mut ads_retried = false;
+    let mut capacity_ad_retried = false;
+    let mut capacity_fallback = false;
+    let mut reset_retried = false;
+    let mut overload_retried = false;
+
+    loop {
+        let response = send_chat(runtime, &token, &version, &body).await?;
+        let status = response.status().as_u16();
+
+        if status == 403 {
+            let buffered = buffer(response).await?;
+            let text = String::from_utf8_lossy(&buffered.body);
+            if text.contains("ads_required") && runtime.auto_ad() && !ads_retried {
+                ads_retried = true;
+                if runtime.refresh_ad_for_request().await {
+                    runtime.log(
+                        LogLevel::Ad,
+                        "Upstream asked for an ad; refreshed and retried.",
+                    );
+                    continue;
+                }
+            }
+            return Ok(Upstream::Buffered(buffered));
+        }
+
+        if status == 409 {
+            let buffered = buffer(response).await?;
+            let text = String::from_utf8_lossy(&buffered.body);
+            if text.contains("concurrent_session") && !reset_retried {
+                reset_retried = true;
+                if runtime.reset_session().await {
+                    runtime.log(
+                        LogLevel::Warn,
+                        "Released a stale FreePi session lease and retried.",
+                    );
+                    continue;
+                }
+                return Ok(Upstream::Buffered(buffered));
+            }
+            if text.contains("model_at_capacity") {
+                if runtime.auto_ad() && !capacity_ad_retried {
+                    capacity_ad_retried = true;
+                    if runtime.refresh_ad_for_request().await {
+                        continue;
+                    }
+                }
+                let wanted = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let target = runtime.default_model().await.unwrap_or_default();
+                if !capacity_fallback && !target.is_empty() && target != wanted {
+                    capacity_fallback = true;
+                    body["model"] = Value::String(target.clone());
+                    runtime.log(
+                        LogLevel::Warn,
+                        format!("Model {wanted} is at capacity; trying {target}."),
+                    );
+                    continue;
+                }
+                return Ok(Upstream::Buffered(buffered));
+            }
+            return Ok(Upstream::Buffered(buffered));
+        }
+
+        if (status == 502 || status == 503) && !overload_retried {
+            let buffered = buffer(response).await?;
+            let text = String::from_utf8_lossy(&buffered.body);
+            if text.contains("upstream_error") || text.contains("overloaded") {
+                overload_retried = true;
+                runtime.log(
+                    LogLevel::Warn,
+                    format!("FreePi returned HTTP {status}; retrying once."),
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            return Ok(Upstream::Buffered(buffered));
+        }
+
+        return Ok(Upstream::Live(response));
+    }
+}

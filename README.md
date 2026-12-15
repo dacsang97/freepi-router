@@ -1,0 +1,204 @@
+# Freepi Router
+
+Freepi Router is a small desktop app that turns your FreePi account into a local API.
+It serves OpenAI- and Anthropic-compatible endpoints on `127.0.0.1`, so Claude Code, the
+OpenAI and Anthropic SDKs, and most chat apps can use FreePi models.
+FreePi is free because it shows ads; the app shows them in its window and refreshes them while you work.
+
+The window is built with [GPUI](https://www.gpui.rs), Zed's UI framework.
+
+> This is an independent project. It is not affiliated with FreePi or Zed.
+> Using FreePi means accepting FreePi's terms and privacy policy.
+
+## Run
+
+You need Rust 1.89 or newer.
+
+```sh
+cargo run --release
+```
+
+On first start the app creates `~/.freepi-router/config.json` with a random local API key.
+About a second later it loads the model catalog, your account and the first ad.
+
+macOS is the tested platform. Windows and Linux builds should work but are untested.
+On macOS the build compiles shaders at runtime, so you don't need the Metal toolchain.
+
+## The window
+
+The window has four tabs and a sponsor card that stays at the bottom of every tab.
+
+- **Home**: sign in, see your daily allowance, and copy the base URLs and API key.
+- **Clients**: ready-to-paste setup for Claude Code, Pi and Oh My Pi.
+- **Settings**: local port, API key, ad refresh, FreePi server, model catalog, config file.
+- **Log**: what the app has been doing, newest first. Prompts are never logged.
+
+The dot in the header is green when the router is listening, yellow while it starts, and red when it is offline.
+
+## Sign in
+
+On **Home**, read the consent text and click **Agree & sign in with GitHub**.
+The app opens GitHub in your browser and shows a one-time code. Enter it on GitHub and the app finishes signing in.
+The sign-in token is saved in the config file, readable only by you.
+
+If you have not signed in through the app, it also uses `FREEPI_TOKEN` or an existing
+[FreePi CLI](https://freepi.ai) sign-in (`~/.free-pi/agent/credentials.json`). It reads those in place and never copies them.
+
+**Sign out** revokes every FreePi session for your account, on all devices.
+After you sign out, the app also stops using `FREEPI_TOKEN` and the CLI sign-in until you sign in again in the app.
+It does not delete the CLI's credential file.
+
+A sign-in is tied to the server that issued it. The app never sends a token to a different server.
+
+## Connect a client
+
+Copy the values from **Home**. With the default port:
+
+| Client | Base URL |
+|---|---|
+| OpenAI-compatible | `http://127.0.0.1:8787/v1` |
+| Anthropic-compatible | `http://127.0.0.1:8787` |
+
+Use the local API key from the app as the client's API key, not your FreePi token.
+
+### Clients tab
+
+Pick a client and its models (the model picker searches as you type), then copy each step. Snippets contain your current port,
+API key and model ids, and only configure the client; you start it yourself.
+
+| Client | What you copy | Where it goes |
+|---|---|---|
+| Claude Code | Shell exports, or the same values as JSON | Your shell, or the `env` block of `~/.claude/settings.json` |
+| Pi | Provider with every catalog model, then the default model | `~/.pi/agent/models.json`, `~/.pi/agent/settings.json` |
+| Oh My Pi | Provider with every catalog model, then model roles | `~/.omp/agent/models.yml`, `~/.omp/agent/config.yml` |
+
+If a file already exists, merge the `freepi` entry into it rather than replacing it.
+
+For **Pi** and **Oh My Pi**, **Quick install** writes both files for you. It changes only the
+`freepi` provider and the model keys, keeps everything else, and saves a copy of each existing file
+next to it first (`models.yml.bak-<date>-<time>`). A file it can't parse is left alone and reported.
+Restart the client afterwards.
+Copy the snippets again after you regenerate the API key.
+
+**Claude Code** gets two models. The main model is the default and backs the `opus` and
+`sonnet` aliases; the fast model backs `haiku` and background tasks:
+
+```sh
+export ANTHROPIC_BASE_URL='http://127.0.0.1:8787'
+export ANTHROPIC_AUTH_TOKEN='<local API key>'
+export ANTHROPIC_MODEL='particle'
+export ANTHROPIC_DEFAULT_OPUS_MODEL='particle'
+export ANTHROPIC_DEFAULT_SONNET_MODEL='particle'
+export ANTHROPIC_DEFAULT_HAIKU_MODEL='particle'
+```
+
+`ANTHROPIC_AUTH_TOKEN` is sent as a bearer token, so Claude Code doesn't ask you to approve an API key.
+Model ids must be FreePi ids from **Settings → Models**, not Claude model names.
+
+**Pi** and **Oh My Pi** use the OpenAI-compatible endpoint (`api: openai-completions`).
+Oh My Pi refers to models as `freepi/<model id>`; its `smol` role gets the fast model.
+
+**Codex** isn't supported yet. Current Codex releases only speak the OpenAI Responses API
+(`/v1/responses`), which the router doesn't serve.
+
+### OpenAI-compatible
+
+```sh
+export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
+export OPENAI_API_KEY="<local API key>"
+
+curl "$OPENAI_BASE_URL/chat/completions" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"particle","messages":[{"role":"user","content":"hello"}]}'
+```
+
+### Endpoints
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/v1/chat/completions` | OpenAI chat, streaming or JSON. Fields pass through unchanged. |
+| `GET` | `/v1/models` | The FreePi model catalog. |
+| `POST` | `/v1/messages` | Anthropic messages, streaming SSE or JSON. |
+| `POST` | `/v1/messages/count_tokens` | Local estimate; does not call FreePi. |
+| `GET` | `/health` | Liveness check. |
+
+Both styles accept `Authorization: Bearer <key>`. The Anthropic endpoints also accept `x-api-key`.
+
+The Anthropic endpoint converts to and from OpenAI chat: text, images, system prompts,
+`tools`, `tool_choice`, tool results, `stop_sequences`, streaming (including `input_json_delta`) and usage.
+
+If you regenerate the API key, clients still using the old key get `401` right away.
+
+## Ads
+
+FreePi requires ads for free use. The sponsor card at the bottom of the window is where they appear.
+
+- Ads refresh every 10 minutes by default. Change the interval or turn auto-refresh off in **Settings → Ads**.
+- Auto-refresh also handles FreePi's `403 ads_required`: the app loads an ad and retries the request.
+  With auto-refresh off, those requests fail until you click **Refresh**.
+- Ads refresh and count only while the window is visible. Hiding or covering it pauses them, so keep it in view while you use the router.
+- A burst of `ads_required` responses within 10 seconds triggers one refresh, not one per request.
+- "No sponsor right now" means FreePi has no ad to show. It is not a sign-in problem.
+- Conversation text is never sent to the ad service. Ad and completion requests carry `x-ad-context: none`.
+- Ad images are not drawn yet; the card shows the ad's text.
+
+The router also retries FreePi's `409 concurrent_session` (after resetting the session),
+`409 model_at_capacity`, and temporary `502`/`503` errors.
+
+## Settings
+
+Everything you normally change is in the app; you don't need to edit the config file.
+
+- **Local port**: enter a port from 1024 to 65535 and click **Apply**. The router restarts.
+- **API key**: **Regenerate** creates a new key.
+- **FreePi server**: change it to use a mirror or test server. Models reload, and you may need to sign in again.
+
+The config file is written atomically and is readable only by you on macOS and Linux.
+
+```json
+{
+  "port": 8787,
+  "api_key": "fr-...",
+  "auto_ad": true,
+  "ad_refresh_secs": 600,
+  "base_url": "https://api.freepi.ai",
+  "token": "",
+  "signed_out": false
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `port` | Local router port. |
+| `api_key` | Key clients use to reach the router. |
+| `auto_ad` | Refresh ads on a timer and answer `403 ads_required` automatically. |
+| `ad_refresh_secs` | Refresh interval. The app cycles through 1m, 5m, 10m, 30m and 1h. |
+| `base_url` | FreePi server. |
+| `token` | Token from signing in through the app. Empty means use `FREEPI_TOKEN` or the CLI sign-in. |
+| `token_issuer` | Server that issued `token`. The token is not used with any other server. |
+| `signed_out` | Set by **Sign out**. While `true`, `FREEPI_TOKEN` and the CLI sign-in are ignored. |
+
+Environment variables:
+
+| Variable | Effect |
+|---|---|
+| `FREEPI_ROUTER_DIR` | Config folder (default `~/.freepi-router`). |
+| `FREEPI_TOKEN` | FreePi token to use when the app has no sign-in of its own. |
+| `FREEPI_CREDENTIALS` | Path to the FreePi CLI's `credentials.json`. |
+
+## Security
+
+- The router listens on `127.0.0.1` only. There is no option to expose it to your network.
+- Clients use the local API key. Your FreePi token never leaves the app.
+- One FreePi account is used with one session for the whole run.
+- The app does not update itself, has no tray icon, and stops when you close the window.
+
+## Limits
+
+- One FreePi account. No account rotation or configurable model mapping.
+- Anthropic `thinking` blocks and server-side tools are dropped. Client-defined tools work.
+- No OpenAI Responses API (`/v1/responses`), so no Codex. No Gemini or Ollama endpoints.
+- In Anthropic streams, `message_start` reports an estimated input token count; the final
+  `message_delta` carries real usage when FreePi returns it. A stream that ends early is reported as an SSE `error`.
+- If FreePi changes its consent version or sign-in flow, `CONSENT_VERSION` in `src/config.rs` and the flow in `src/auth.rs` need updating.
