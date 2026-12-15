@@ -156,6 +156,24 @@ fn token_issuer_from_jwt(token: &str) -> Option<String> {
     origin(jwt_payload(token)?.get("iss")?.as_str()?)
 }
 
+/// Stable identifier for the account behind `token` (JWT `sub` when present,
+/// otherwise the raw token). Used to detect account switches in `Runtime`.
+pub fn account_identity(token: &str) -> String {
+    if let Some(sub) = jwt_payload(token)
+        .and_then(|value| {
+            value
+                .get("sub")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|sub| !sub.trim().is_empty())
+    {
+        format!("sub:{sub}")
+    } else {
+        token.trim().to_string()
+    }
+}
+
 fn token_is_guest(token: &str) -> bool {
     jwt_payload(token)
         .and_then(|value| value.get("guest").and_then(serde_json::Value::as_bool))

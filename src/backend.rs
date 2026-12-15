@@ -367,7 +367,8 @@ pub struct Runtime {
     config_path: PathBuf,
     snapshot: Arc<RwLock<Snapshot>>,
     notify: Sender<()>,
-    session_id: String,
+    session_id: StdMutex<String>,
+    session_account: StdMutex<Option<String>>,
     meta: AsyncMutex<Option<Meta>>,
     meta_refresh_lock: AsyncMutex<()>,
     me_lock: AsyncMutex<()>,
@@ -410,6 +411,8 @@ impl Runtime {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let initial_port = config.port;
+        let initial_account =
+            auth::resolve_token(&config).map(|resolved| auth::account_identity(&resolved.token));
         let (port_tx, port_rx) = watch::channel(initial_port);
         Self {
             http,
@@ -418,7 +421,8 @@ impl Runtime {
             config_path,
             snapshot,
             notify,
-            session_id: format!("fpr-{}", uuid::Uuid::new_v4()),
+            session_id: StdMutex::new(format!("fpr-{}", uuid::Uuid::new_v4())),
+            session_account: StdMutex::new(initial_account),
             meta: AsyncMutex::new(None),
             meta_refresh_lock: AsyncMutex::new(()),
             me_lock: AsyncMutex::new(()),
@@ -462,8 +466,35 @@ impl Runtime {
         self.config.read().unwrap().auto_ad
     }
 
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    pub fn session_id(&self) -> String {
+        self.session_id.lock().unwrap().clone()
+    }
+
+    fn reset_session_state(&self, next_account: Option<String>) {
+        *self.session_id.lock().unwrap() = format!("fpr-{}", uuid::Uuid::new_v4());
+        *self.session_account.lock().unwrap() = next_account;
+        *self.rendered_ad_token.lock().unwrap() = None;
+        *self.last_impression.lock().unwrap() = None;
+    }
+
+    fn ensure_session_for_token(&self, token: &str) {
+        let next = auth::account_identity(token);
+        let mut guard = self.session_account.lock().unwrap();
+        match guard.as_deref() {
+            None => *guard = Some(next),
+            Some(prev) if prev == next => {}
+            Some(_) => {
+                *guard = Some(next);
+                drop(guard);
+                *self.session_id.lock().unwrap() = format!("fpr-{}", uuid::Uuid::new_v4());
+                *self.rendered_ad_token.lock().unwrap() = None;
+                *self.last_impression.lock().unwrap() = None;
+                self.log(
+                    LogLevel::Info,
+                    "FreePi account changed: started a fresh router session.",
+                );
+            }
+        }
     }
 
     pub fn current_turn_id(&self) -> String {
@@ -493,6 +524,7 @@ impl Runtime {
                         config.token_issuer = None;
                     }
                 });
+                self.reset_session_state(None);
             }
         }
         *self.rendered_ad_token.lock().unwrap() = None;
@@ -511,7 +543,9 @@ impl Runtime {
 
     pub fn token(&self) -> Option<ResolvedToken> {
         let config = self.config.read().unwrap().clone();
-        auth::resolve_token(&config)
+        let resolved = auth::resolve_token(&config)?;
+        self.ensure_session_for_token(&resolved.token);
+        Some(resolved)
     }
 
     fn config_snapshot(&self) -> AppConfig {
@@ -793,6 +827,7 @@ impl Runtime {
             snapshot.ad.last_trigger = Some(trigger.to_string());
         });
 
+        let session_id = self.session_id();
         let fetched = ads::fetch_next(
             &self.http,
             &config.base_url,
@@ -801,7 +836,7 @@ impl Runtime {
             trigger,
             &timezone,
             &locale,
-            &self.session_id,
+            &session_id,
             &turn_id,
         )
         .await;
@@ -869,7 +904,7 @@ impl Runtime {
                     &self.no_redirect_http,
                     &config.base_url,
                     &resolved.token,
-                    &self.session_id,
+                    &session_id,
                     &ad,
                 )
                 .await
@@ -1065,6 +1100,7 @@ impl Runtime {
         };
         match result {
             Ok(_) => {
+                self.reset_session_state(None);
                 self.publish(|snapshot| {
                     snapshot.login = None;
                     snapshot.account = None;
@@ -1282,6 +1318,7 @@ impl Runtime {
                         });
                         *self.rendered_ad_token.lock().unwrap() = None;
                         *self.last_impression.lock().unwrap() = None;
+                        self.reset_session_state(None);
                         *self.last_me_attempt.lock().unwrap() = None;
                         *self.last_meta_attempt.lock().unwrap() = None;
                         *self.last_ad_attempt.lock().unwrap() = None;
@@ -1572,10 +1609,11 @@ impl Runtime {
                     }
                     let issuer = auth::origin(base);
                     self.update_config(|config| {
-                        config.token = token;
+                        config.token = token.clone();
                         config.token_issuer = issuer;
                         config.signed_out = false;
                     })?;
+                    self.ensure_session_for_token(&token);
                     return Ok(());
                 }
                 Err(PollFailure::Transient(error)) => {
@@ -2890,5 +2928,39 @@ mod tests {
                 .iter()
                 .any(|entry| entry.message.contains("1 image(s) omitted"))
         );
+    }
+
+    #[tokio::test]
+    async fn switching_account_rotates_session_id() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake).await;
+        let proxy = spawn_proxy(&base).await;
+        let initial_session = proxy.runtime.session_id();
+
+        let _ = proxy.runtime.begin_sign_out();
+        let after_signout = proxy.runtime.session_id();
+        assert_ne!(after_signout, initial_session);
+
+        // Switching directly to another token identity also rotates x-session-id.
+        proxy
+            .runtime
+            .update_config(|c| {
+                c.token = "other-account-jwt".to_string();
+                c.token_issuer = auth::origin(&base);
+                c.signed_out = false;
+            })
+            .unwrap();
+        let _ = proxy.runtime.token();
+        let session_a = proxy.runtime.session_id();
+
+        proxy
+            .runtime
+            .update_config(|c| {
+                c.token = "third-account-jwt".to_string();
+            })
+            .unwrap();
+        let _ = proxy.runtime.token();
+        let session_b = proxy.runtime.session_id();
+        assert_ne!(session_b, session_a);
     }
 }

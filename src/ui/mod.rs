@@ -354,9 +354,11 @@ fn model_access(model: &ModelInfo) -> (&'static str, u32) {
     } else {
         match model.access.as_deref() {
             Some("free_unlimited") => ("Unlimited", C_GREEN),
-            Some("free") => ("Free", C_GREEN),
+            Some("free") => ("Free (daily)", C_ACCENT),
             Some("premium_only") => ("Premium", C_WARN),
-            _ if model.free || model.tier.as_deref() == Some("regular") => ("Free", C_GREEN),
+            _ if model.free || model.tier.as_deref() == Some("regular") => {
+                ("Free (daily)", C_ACCENT)
+            }
             _ if model.tier.as_deref() == Some("premium") => ("Premium", C_WARN),
             _ => ("Available", C_ACCENT),
         }
@@ -1376,7 +1378,9 @@ impl RouterView {
             ),
         ];
         model_rows.extend(snap.models.iter().map(model_row));
-        let models = group("Models", Some(snap.models.len().to_string()), model_rows);
+        let models = group("Models", Some(snap.models.len().to_string()), model_rows).child(caption(
+            "Unlimited: uses daily credits, then keeps working on spare capacity · Free (daily): stops when daily credits run out · Premium: bought credits.",
+        ));
 
         let config_path = snap.config_path.clone();
         let about = group(
