@@ -6,7 +6,7 @@
 
 use crate::{
     ads::{self, AdNext},
-    auth::{self, ResolvedToken, TokenPoll, TokenSource},
+    auth::{self, ConnectStartError, PollFailure, ResolvedToken, TokenPoll, TokenSource},
     config::{self, APP_VERSION, AppConfig},
     proxy,
 };
@@ -85,8 +85,15 @@ pub struct AccountInfo {
     pub notice: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginMethod {
+    WebConnect,
+    GitHubDevice,
+}
+
 #[derive(Clone, Debug)]
 pub struct LoginState {
+    pub method: LoginMethod,
     pub user_code: String,
     pub browser_url: String,
     pub expires_in: Option<u64>,
@@ -95,8 +102,9 @@ pub struct LoginState {
 }
 
 impl LoginState {
-    pub fn starting() -> Self {
+    pub fn starting(method: LoginMethod) -> Self {
         Self {
+            method,
             user_code: String::new(),
             browser_url: String::new(),
             expires_in: None,
@@ -105,8 +113,9 @@ impl LoginState {
         }
     }
 
-    pub fn failed(error: impl Into<String>) -> Self {
+    pub fn failed(method: LoginMethod, error: impl Into<String>) -> Self {
         Self {
+            method,
             user_code: String::new(),
             browser_url: String::new(),
             expires_in: None,
@@ -126,6 +135,7 @@ pub enum ServerStatus {
 #[derive(Clone, Debug, Default)]
 pub struct AdState {
     pub current: Option<AdNext>,
+    pub icon: Option<Arc<gpui::Image>>,
     pub last_updated: Option<DateTime<Local>>,
     pub last_impression: Option<DateTime<Local>>,
     pub last_error: Option<String>,
@@ -206,6 +216,7 @@ pub enum Command {
     RefreshAccount,
     RefreshModels,
     BeginLogin,
+    BeginDeviceLogin,
     CancelLogin,
     SignOut,
     ToggleAutoAd,
@@ -374,6 +385,11 @@ pub struct Runtime {
     login_active: AtomicBool,
     /// Serializes "commit a polled token" against cancel/sign-out.
     login_commit: StdMutex<()>,
+    turn_id: StdMutex<String>,
+    rendered_ad_token: StdMutex<Option<String>>,
+    suppress_browser_open: bool,
+    #[cfg(test)]
+    opened_urls: StdMutex<Vec<String>>,
 }
 
 impl Runtime {
@@ -420,6 +436,11 @@ impl Runtime {
             login_generation: AtomicU64::new(0),
             login_active: AtomicBool::new(false),
             login_commit: StdMutex::new(()),
+            turn_id: StdMutex::new(uuid::Uuid::new_v4().to_string()),
+            rendered_ad_token: StdMutex::new(None),
+            suppress_browser_open: cfg!(test),
+            #[cfg(test)]
+            opened_urls: StdMutex::new(Vec::new()),
         }
     }
 
@@ -443,6 +464,49 @@ impl Runtime {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn current_turn_id(&self) -> String {
+        self.turn_id.lock().unwrap().clone()
+    }
+
+    fn start_turn(&self) -> String {
+        let next = uuid::Uuid::new_v4().to_string();
+        *self.turn_id.lock().unwrap() = next.clone();
+        next
+    }
+
+    pub fn take_rendered_ad_token(&self) -> Option<String> {
+        self.rendered_ad_token.lock().unwrap().take()
+    }
+
+    pub fn handle_unauthorized(&self, source: TokenSource, rejected_token: &str) {
+        let message = "FreePi rejected this sign-in. Sign in again.".to_string();
+        let previous_error = self.snapshot.read().unwrap().account_error.clone();
+        if source == TokenSource::App {
+            let rejected = rejected_token.trim().to_string();
+            let should_clear = self.config.read().unwrap().token.trim() == rejected;
+            if should_clear {
+                let _ = self.update_config(|config| {
+                    if config.token.trim() == rejected {
+                        config.token.clear();
+                        config.token_issuer = None;
+                    }
+                });
+            }
+        }
+        *self.rendered_ad_token.lock().unwrap() = None;
+        *self.last_impression.lock().unwrap() = None;
+        self.publish(|snapshot| {
+            snapshot.account = None;
+            snapshot.account_error = Some(message.clone());
+            snapshot.ad.current = None;
+            snapshot.ad.icon = None;
+            snapshot.ad.refreshing = false;
+        });
+        if previous_error.as_deref() != Some(message.as_str()) {
+            self.log(LogLevel::Error, message);
+        }
     }
 
     pub fn token(&self) -> Option<ResolvedToken> {
@@ -637,15 +701,7 @@ impl Runtime {
                 }
             }
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                let message = "FreePi rejected this sign-in. Sign in again.".to_string();
-                self.publish(|snapshot| {
-                    snapshot.token_source = resolved.source;
-                    snapshot.account = None;
-                    snapshot.account_error = Some(message.clone());
-                });
-                if previous_error.as_deref() != Some(message.as_str()) {
-                    self.log(LogLevel::Error, message);
-                }
+                self.handle_unauthorized(resolved.source, &resolved.token);
             }
             Ok(response) => {
                 let status = response.status();
@@ -729,6 +785,9 @@ impl Runtime {
         }
 
         let timezone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
+        let (_, raw_locale) = auth::device_report();
+        let locale = ads::normalize_locale(raw_locale.as_deref());
+        let turn_id = self.start_turn();
         self.publish(|snapshot| {
             snapshot.ad.refreshing = true;
             snapshot.ad.last_trigger = Some(trigger.to_string());
@@ -741,7 +800,9 @@ impl Runtime {
             &version,
             trigger,
             &timezone,
+            &locale,
             &self.session_id,
+            &turn_id,
         )
         .await;
 
@@ -757,8 +818,10 @@ impl Runtime {
                 }
                 let source_label = ad.source_label().to_string();
                 let headline = ad.headline().to_string();
+                *self.rendered_ad_token.lock().unwrap() = Some(ad.click_token.clone());
                 self.publish(|snapshot| {
                     snapshot.ad.current = Some(ad.clone());
+                    snapshot.ad.icon = None;
                     snapshot.ad.last_updated = Some(Local::now());
                     snapshot.ad.last_impression_error = None;
                     snapshot.ad.last_error = None;
@@ -766,6 +829,33 @@ impl Runtime {
                     snapshot.ad.refresh_count += 1;
                     snapshot.stats.ad_refreshes += 1;
                 });
+                if let Some(icon_url) = ad.icon_url().map(str::to_string) {
+                    let client = self.no_redirect_http.clone();
+                    let snapshot_lock = self.snapshot.clone();
+                    let notify = self.notify.clone();
+                    let expected_token = ad.click_token.clone();
+                    tokio::spawn(async move {
+                        if let Some((format, bytes)) = ads::fetch_icon(&client, &icon_url).await {
+                            let image = Arc::new(gpui::Image::from_bytes(format, bytes));
+                            let mut changed = false;
+                            {
+                                let mut snapshot = snapshot_lock.write().unwrap();
+                                if snapshot
+                                    .ad
+                                    .current
+                                    .as_ref()
+                                    .is_some_and(|cur| cur.click_token == expected_token)
+                                {
+                                    snapshot.ad.icon = Some(image);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let _ = notify.try_send(());
+                            }
+                        }
+                    });
+                }
                 self.log(
                     LogLevel::Ad,
                     format!("Loaded {source_label} ad: {headline}"),
@@ -816,8 +906,10 @@ impl Runtime {
                 }
             }
             Ok(None) => {
+                *self.rendered_ad_token.lock().unwrap() = None;
                 self.publish(|snapshot| {
                     snapshot.ad.current = None;
+                    snapshot.ad.icon = None;
                     snapshot.ad.last_updated = Some(Local::now());
                     snapshot.ad.last_error = None;
                     snapshot.ad.refreshing = false;
@@ -826,11 +918,18 @@ impl Runtime {
                 false
             }
             Err(error) => {
+                if error.is_unauthorized() {
+                    self.handle_unauthorized(resolved.source, &resolved.token);
+                    return false;
+                }
                 self.publish(|snapshot| {
                     snapshot.ad.refreshing = false;
-                    snapshot.ad.last_error = Some(error.clone());
+                    snapshot.ad.last_error = Some(error.message.clone());
                 });
-                self.log(LogLevel::Error, format!("Ad refresh failed: {error}"));
+                self.log(
+                    LogLevel::Error,
+                    format!("Ad refresh failed: {}", error.message),
+                );
                 false
             }
         }
@@ -971,11 +1070,13 @@ impl Runtime {
                     snapshot.account = None;
                     snapshot.account_error = None;
                     snapshot.ad.current = None;
+                    snapshot.ad.icon = None;
                     snapshot.ad.refreshing = false;
                     snapshot.ad.last_error = None;
                     snapshot.ad.last_impression = None;
                     snapshot.ad.last_impression_error = None;
                 });
+                *self.rendered_ad_token.lock().unwrap() = None;
                 *self.last_impression.lock().unwrap() = None;
                 *self.last_me_attempt.lock().unwrap() = None;
                 *self.last_ad_attempt.lock().unwrap() = None;
@@ -1051,22 +1152,10 @@ impl Runtime {
                 });
             }
             Command::BeginLogin => {
-                let generation = {
-                    let _commit = self.login_commit.lock().unwrap();
-                    if self
-                        .login_active
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_err()
-                    {
-                        return;
-                    }
-                    self.login_generation.fetch_add(1, Ordering::SeqCst) + 1
-                };
-                self.publish(|snapshot| snapshot.login = Some(LoginState::starting()));
-                let runtime = self.clone();
-                tokio::spawn(async move {
-                    runtime.run_login(generation).await;
-                });
+                self.begin_login_flow(LoginMethod::WebConnect, true, false);
+            }
+            Command::BeginDeviceLogin => {
+                self.begin_login_flow(LoginMethod::GitHubDevice, false, true);
             }
             Command::CancelLogin => {
                 {
@@ -1075,7 +1164,7 @@ impl Runtime {
                     self.login_active.store(false, Ordering::SeqCst);
                 }
                 self.publish(|snapshot| snapshot.login = None);
-                self.log(LogLevel::Info, "GitHub sign-in cancelled.");
+                self.log(LogLevel::Info, "Sign-in cancelled.");
             }
             Command::SignOut => {
                 // Clear local state synchronously so the UI reflects the logout
@@ -1184,12 +1273,14 @@ impl Runtime {
                             snapshot.models.clear();
                             snapshot.models_error = None;
                             snapshot.ad.current = None;
+                            snapshot.ad.icon = None;
                             snapshot.ad.refreshing = false;
                             snapshot.ad.last_updated = None;
                             snapshot.ad.last_impression = None;
                             snapshot.ad.last_error = None;
                             snapshot.ad.last_impression_error = None;
                         });
+                        *self.rendered_ad_token.lock().unwrap() = None;
                         *self.last_impression.lock().unwrap() = None;
                         *self.last_me_attempt.lock().unwrap() = None;
                         *self.last_meta_attempt.lock().unwrap() = None;
@@ -1225,10 +1316,36 @@ impl Runtime {
         }
     }
 
-    // --- GitHub device sign-in ---------------------------------------------
+    // --- FreePi web connect & GitHub device sign-in -----------------------
 
-    async fn run_login(self: Arc<Self>, generation: u64) {
-        let result = self.login_inner(generation).await;
+    fn begin_login_flow(
+        self: &Arc<Self>,
+        method: LoginMethod,
+        auto_fallback: bool,
+        replace_active: bool,
+    ) {
+        let generation = {
+            let _commit = self.login_commit.lock().unwrap();
+            if !replace_active
+                && self
+                    .login_active
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                return;
+            }
+            self.login_active.store(true, Ordering::SeqCst);
+            self.login_generation.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        self.publish(|snapshot| snapshot.login = Some(LoginState::starting(method)));
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            runtime.run_login(generation, method, auto_fallback).await;
+        });
+    }
+
+    async fn run_login(self: Arc<Self>, generation: u64, method: LoginMethod, auto_fallback: bool) {
+        let result = self.login_inner(generation, method, auto_fallback).await;
         if self.login_generation.load(Ordering::SeqCst) != generation {
             return;
         }
@@ -1236,7 +1353,7 @@ impl Runtime {
         match result {
             Ok(()) => {
                 self.publish(|snapshot| snapshot.login = None);
-                self.log(LogLevel::Info, "Signed in with GitHub.");
+                self.log(LogLevel::Info, "Signed in to FreePi.");
                 *self.last_me_attempt.lock().unwrap() = None;
                 *self.last_ad_attempt.lock().unwrap() = None;
                 let runtime = self.clone();
@@ -1255,14 +1372,111 @@ impl Runtime {
                         login.waiting = false;
                         login.error = Some(error.clone());
                     }
-                    None => snapshot.login = Some(LoginState::failed(error.clone())),
+                    None => snapshot.login = Some(LoginState::failed(method, error.clone())),
                 });
                 self.log(LogLevel::Error, format!("Sign-in failed: {error}"));
             }
         }
     }
 
-    async fn login_inner(&self, generation: u64) -> Result<(), String> {
+    async fn login_inner(
+        &self,
+        generation: u64,
+        method: LoginMethod,
+        auto_fallback: bool,
+    ) -> Result<(), String> {
+        match method {
+            LoginMethod::WebConnect => {
+                let config = self.config_snapshot();
+                let base = config.base_url.clone();
+                let client = self.http.clone();
+                match auth::start_connect(&client, &base).await {
+                    Ok(connect) => self.connect_login_inner(generation, &base, connect).await,
+                    Err(ConnectStartError::Terminal(err)) => Err(err),
+                    Err(ConnectStartError::Fallback(reason)) if auto_fallback => {
+                        self.log(
+                            LogLevel::Info,
+                            format!(
+                                "Browser sign-in unavailable ({reason}); using GitHub device code."
+                            ),
+                        );
+                        self.publish(|snapshot| {
+                            snapshot.login = Some(LoginState::starting(LoginMethod::GitHubDevice));
+                        });
+                        self.device_login_inner(generation).await
+                    }
+                    Err(ConnectStartError::Fallback(err)) => Err(err),
+                }
+            }
+            LoginMethod::GitHubDevice => self.device_login_inner(generation).await,
+        }
+    }
+
+    fn open_login_browser(&self, url: &str) {
+        if auth::safe_browser_url(url).is_none() {
+            return;
+        }
+        #[cfg(test)]
+        self.opened_urls.lock().unwrap().push(url.to_string());
+        if !self.suppress_browser_open
+            && let Err(error) = open::that_detached(url)
+        {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Could not open a browser automatically: {error}. Use the link in the app."
+                ),
+            );
+        }
+    }
+
+    async fn connect_login_inner(
+        &self,
+        generation: u64,
+        base: &str,
+        connect: auth::ConnectStart,
+    ) -> Result<(), String> {
+        if self.login_generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
+        }
+        let expires = connect.expires_in.max(60);
+        self.publish(|snapshot| {
+            snapshot.login = Some(LoginState {
+                method: LoginMethod::WebConnect,
+                user_code: connect.confirm_code.clone(),
+                browser_url: connect.connect_url.clone(),
+                expires_in: Some(expires),
+                waiting: true,
+                error: None,
+            });
+        });
+        self.log(
+            LogLevel::Info,
+            format!(
+                "FreePi sign-in code {} · check the browser page matches and click Connect.",
+                connect.confirm_code
+            ),
+        );
+        self.open_login_browser(&connect.connect_url);
+
+        self.poll_login_loop(
+            generation,
+            base,
+            expires,
+            connect.interval,
+            Some(Duration::from_secs(10 * 60)),
+            || {
+                let client = self.http.clone();
+                let base = base.to_string();
+                let session_id = connect.session_id.clone();
+                let poll_secret = connect.poll_secret.clone();
+                async move { auth::poll_connect(&client, &base, &session_id, &poll_secret).await }
+            },
+        )
+        .await
+    }
+
+    async fn device_login_inner(&self, generation: u64) -> Result<(), String> {
         let config = self.config_snapshot();
         let base = config.base_url.clone();
         let client = self.http.clone();
@@ -1275,6 +1489,7 @@ impl Runtime {
         let expires = device.expires_in.unwrap_or(900).max(60);
         self.publish(|snapshot| {
             snapshot.login = Some(LoginState {
+                method: LoginMethod::GitHubDevice,
                 user_code: device.user_code.clone(),
                 browser_url: browser_url.clone(),
                 expires_in: Some(expires),
@@ -1291,24 +1506,39 @@ impl Runtime {
                 expires.div_ceil(60)
             ),
         );
-        if (browser_url.starts_with("https://") || browser_url.starts_with("http://"))
-            && let Err(error) = open::that_detached(&browser_url)
-        {
-            self.log(
-                LogLevel::Warn,
-                format!(
-                    "Could not open a browser automatically: {error}. Use the link in the app."
-                ),
-            );
-        }
+        self.open_login_browser(&browser_url);
 
         if self.login_generation.load(Ordering::SeqCst) != generation {
             return Ok(());
         }
         auth::submit_consent(&client, &base, &device.session_id).await?;
 
-        let deadline = Instant::now() + Duration::from_secs(expires);
-        let mut interval = device.interval.clamp(1, 30);
+        self.poll_login_loop(generation, &base, expires, device.interval, None, || {
+            let client = self.http.clone();
+            let base = base.clone();
+            let session_id = device.session_id.clone();
+            let poll_secret = device.poll_secret.clone();
+            async move { auth::poll_token(&client, &base, &session_id, poll_secret.as_deref()).await }
+        })
+        .await
+    }
+
+    async fn poll_login_loop<F, Fut>(
+        &self,
+        generation: u64,
+        base: &str,
+        expires: u64,
+        initial_interval: u64,
+        slow_after: Option<Duration>,
+        mut poll_once: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<TokenPoll, PollFailure>>,
+    {
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(expires);
+        let mut interval = initial_interval.clamp(1, 30);
         let mut transient_failures = 0u32;
         loop {
             if self.login_generation.load(Ordering::SeqCst) != generation {
@@ -1317,18 +1547,18 @@ impl Runtime {
             if Instant::now() >= deadline {
                 return Err("The sign-in code expired. Start sign-in again.".to_string());
             }
-            tokio::time::sleep(Duration::from_secs(interval)).await;
+            if let Some(threshold) = slow_after
+                && started_at.elapsed() >= threshold
+            {
+                interval = interval.max(10);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = Duration::from_secs(interval).min(remaining);
+            tokio::time::sleep(wait).await;
             if self.login_generation.load(Ordering::SeqCst) != generation {
                 return Ok(());
             }
-            match auth::poll_token(
-                &client,
-                &base,
-                &device.session_id,
-                device.poll_secret.as_deref(),
-            )
-            .await
-            {
+            match poll_once().await {
                 Ok(TokenPoll::Pending { retry_after }) => {
                     transient_failures = 0;
                     if let Some(seconds) = retry_after {
@@ -1340,7 +1570,7 @@ impl Runtime {
                     if self.login_generation.load(Ordering::SeqCst) != generation {
                         return Ok(());
                     }
-                    let issuer = auth::origin(&base);
+                    let issuer = auth::origin(base);
                     self.update_config(|config| {
                         config.token = token;
                         config.token_issuer = issuer;
@@ -1348,17 +1578,14 @@ impl Runtime {
                     })?;
                     return Ok(());
                 }
-                Err(error) => {
-                    if error.starts_with("Can't reach FreePi")
-                        || error.contains("temporarily unavailable")
-                    {
-                        transient_failures += 1;
-                        if transient_failures >= 5 {
-                            return Err(error);
-                        }
-                        interval = interval.max(5);
-                        continue;
+                Err(PollFailure::Transient(error)) => {
+                    transient_failures += 1;
+                    if transient_failures >= 5 {
+                        return Err(error);
                     }
+                    interval = interval.max(5);
+                }
+                Err(PollFailure::Terminal(error)) => {
                     return Err(error);
                 }
             }
@@ -1618,6 +1845,8 @@ mod tests {
         ad_context: String,
         session: String,
         version: String,
+        turn_id: String,
+        ad_token: String,
     }
 
     #[derive(Clone)]
@@ -1625,7 +1854,15 @@ mod tests {
         seen: Arc<StdMutex<Vec<SeenRequest>>>,
         require_ad: Arc<AtomicBool>,
         ad_requests: Arc<AtomicUsize>,
+        ad_turn_id: Arc<StdMutex<Option<String>>>,
         impressions: Arc<AtomicUsize>,
+        me_unauthorized: Arc<AtomicBool>,
+        connect_starts: Arc<AtomicUsize>,
+        connect_polls: Arc<AtomicUsize>,
+        connect_start_status: StatusCode,
+        connect_poll_denied: Arc<AtomicBool>,
+        connect_consent_version: Arc<StdMutex<Option<String>>>,
+        connect_poll_secret: Arc<StdMutex<Option<String>>>,
         device_starts: Arc<AtomicUsize>,
         token_polls: Arc<AtomicUsize>,
         consent_version: Arc<StdMutex<Option<String>>>,
@@ -1640,7 +1877,15 @@ mod tests {
                 seen: Arc::new(StdMutex::new(Vec::new())),
                 require_ad: Arc::new(AtomicBool::new(false)),
                 ad_requests: Arc::new(AtomicUsize::new(0)),
+                ad_turn_id: Arc::new(StdMutex::new(None)),
                 impressions: Arc::new(AtomicUsize::new(0)),
+                me_unauthorized: Arc::new(AtomicBool::new(false)),
+                connect_starts: Arc::new(AtomicUsize::new(0)),
+                connect_polls: Arc::new(AtomicUsize::new(0)),
+                connect_start_status: StatusCode::OK,
+                connect_poll_denied: Arc::new(AtomicBool::new(false)),
+                connect_consent_version: Arc::new(StdMutex::new(None)),
+                connect_poll_secret: Arc::new(StdMutex::new(None)),
                 device_starts: Arc::new(AtomicUsize::new(0)),
                 token_polls: Arc::new(AtomicUsize::new(0)),
                 consent_version: Arc::new(StdMutex::new(None)),
@@ -1659,11 +1904,60 @@ mod tests {
             .route("/ads/next", get(fake_ads_next))
             .route("/ads/impression", post(fake_impression))
             .route("/session/reset", post(fake_session_reset))
+            .route("/auth/connect/start", post(fake_connect_start))
+            .route("/auth/connect/poll", post(fake_connect_poll))
             .route("/auth/github/device", post(fake_device_start))
             .route("/auth/consent", post(fake_consent))
             .route("/auth/token", post(fake_token))
             .route("/auth/logout-all", post(fake_logout_all))
             .with_state(state)
+    }
+
+    async fn fake_connect_start(
+        State(state): State<Fake>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> Response {
+        state.connect_starts.fetch_add(1, Ordering::SeqCst);
+        *state.connect_consent_version.lock().unwrap() = body
+            .get("consent_version")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if state.connect_start_status != StatusCode::OK {
+            return (state.connect_start_status, "not supported").into_response();
+        }
+        axum::Json(serde_json::json!({
+            "session_id": "11111111-1111-4111-8111-111111111111",
+            "poll_secret": "fake-connect-secret",
+            "token": "T".repeat(43),
+            "confirm_code": "K7QM-2XPD",
+            "connect_url": "https://freepi.ai/connect#t=test",
+            "expires_in": 600,
+            "interval": 1
+        }))
+        .into_response()
+    }
+
+    async fn fake_connect_poll(
+        State(state): State<Fake>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> Response {
+        let polls = state.connect_polls.fetch_add(1, Ordering::SeqCst);
+        *state.connect_poll_secret.lock().unwrap() = body
+            .get("poll_secret")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if state.connect_poll_denied.load(Ordering::SeqCst) {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "code": "denied", "message": "cancelled" })),
+            )
+                .into_response();
+        }
+        if polls == 0 {
+            axum::Json(serde_json::json!({ "status": "pending" })).into_response()
+        } else {
+            axum::Json(serde_json::json!({ "token": "connect-jwt" })).into_response()
+        }
     }
 
     async fn fake_logout_all(
@@ -1722,7 +2016,14 @@ mod tests {
         }))
     }
 
-    async fn fake_me() -> axum::Json<Value> {
+    async fn fake_me(State(state): State<Fake>) -> Response {
+        if state.me_unauthorized.load(Ordering::SeqCst) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({ "code": "unauthorized", "message": "expired" })),
+            )
+                .into_response();
+        }
         axum::Json(serde_json::json!({
             "handle": "tester",
             "tier": "established",
@@ -1730,6 +2031,7 @@ mod tests {
             "cap_usd_today": 5.0,
             "credit_usd": 0.0
         }))
+        .into_response()
     }
 
     async fn fake_chat(
@@ -1749,6 +2051,8 @@ mod tests {
             ad_context: header("x-ad-context"),
             session: header("x-session-id"),
             version: header("x-client-version"),
+            turn_id: header("x-turn-id"),
+            ad_token: header("x-freepi-ad-token"),
         });
 
         if state.require_ad.load(Ordering::SeqCst) && state.impressions.load(Ordering::SeqCst) == 0
@@ -1797,8 +2101,12 @@ mod tests {
         .into_response()
     }
 
-    async fn fake_ads_next(State(state): State<Fake>) -> axum::Json<Value> {
+    async fn fake_ads_next(State(state): State<Fake>, headers: HeaderMap) -> axum::Json<Value> {
         state.ad_requests.fetch_add(1, Ordering::SeqCst);
+        *state.ad_turn_id.lock().unwrap() = headers
+            .get("x-turn-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         axum::Json(serde_json::json!({
             "ad_id": "ad-1",
             "click_token": "click-1",
@@ -2219,6 +2527,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_connect_login_saves_token_without_separate_consent() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        let generation = proxy
+            .runtime
+            .login_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        proxy.runtime.login_active.store(true, Ordering::SeqCst);
+        proxy
+            .runtime
+            .clone()
+            .run_login(generation, LoginMethod::WebConnect, true)
+            .await;
+
+        let resolved = proxy.runtime.token().expect("connect token saved");
+        assert_eq!(resolved.source, TokenSource::App);
+        assert_eq!(resolved.token, "connect-jwt");
+        assert_eq!(fake.connect_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.connect_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.device_starts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fake.connect_consent_version.lock().unwrap().as_deref(),
+            Some(config::CONSENT_VERSION)
+        );
+        assert_eq!(
+            fake.connect_poll_secret.lock().unwrap().as_deref(),
+            Some("fake-connect-secret")
+        );
+        assert!(fake.consent_version.lock().unwrap().is_none());
+        assert_eq!(
+            *proxy.runtime.opened_urls.lock().unwrap(),
+            vec!["https://freepi.ai/connect#t=test".to_string()]
+        );
+        assert!(!proxy.runtime.login_active.load(Ordering::SeqCst));
+        let snapshot = proxy.runtime.snapshot.read().unwrap();
+        assert!(snapshot.login.is_none());
+        assert_eq!(snapshot.token_source, TokenSource::App);
+        assert!(!snapshot.signed_out);
+    }
+
+    #[tokio::test]
+    async fn web_connect_falls_back_to_device_when_connect_endpoint_is_missing() {
+        let mut fake = Fake::new();
+        fake.connect_start_status = StatusCode::NOT_FOUND;
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        let generation = proxy
+            .runtime
+            .login_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        proxy.runtime.login_active.store(true, Ordering::SeqCst);
+        proxy
+            .runtime
+            .clone()
+            .run_login(generation, LoginMethod::WebConnect, true)
+            .await;
+
+        let resolved = proxy.runtime.token().expect("fallback device token saved");
+        assert_eq!(resolved.token, "device-jwt");
+        assert_eq!(fake.connect_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.device_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.token_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            fake.consent_version.lock().unwrap().as_deref(),
+            Some(config::CONSENT_VERSION)
+        );
+    }
+
+    #[tokio::test]
+    async fn web_connect_denied_does_not_fall_back_to_device() {
+        let fake = Fake::new();
+        fake.connect_poll_denied.store(true, Ordering::SeqCst);
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        proxy
+            .runtime
+            .update_config(|c| {
+                c.token.clear();
+                c.token_issuer = None;
+            })
+            .unwrap();
+        let generation = proxy
+            .runtime
+            .login_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        proxy.runtime.login_active.store(true, Ordering::SeqCst);
+        proxy
+            .runtime
+            .clone()
+            .run_login(generation, LoginMethod::WebConnect, true)
+            .await;
+
+        assert!(proxy.runtime.token().is_none());
+        assert_eq!(fake.connect_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.connect_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.device_starts.load(Ordering::SeqCst), 0);
+        let snapshot = proxy.runtime.snapshot.read().unwrap();
+        let login = snapshot.login.as_ref().expect("failed login state kept");
+        assert!(!login.waiting);
+        assert!(login.error.as_deref().unwrap_or("").contains("cancelled"));
+    }
+
+    #[tokio::test]
     async fn device_login_records_consent_and_saves_token() {
         let fake = Fake::new();
         let base = spawn_fake(fake.clone()).await;
@@ -2229,7 +2644,11 @@ mod tests {
             .fetch_add(1, Ordering::SeqCst)
             + 1;
         proxy.runtime.login_active.store(true, Ordering::SeqCst);
-        proxy.runtime.clone().run_login(generation).await;
+        proxy
+            .runtime
+            .clone()
+            .run_login(generation, LoginMethod::GitHubDevice, false)
+            .await;
 
         let resolved = proxy.runtime.token().expect("device token saved");
         assert_eq!(resolved.source, TokenSource::App);
@@ -2284,5 +2703,57 @@ mod tests {
         assert_eq!(account.remaining_usd, 2.5);
         assert_eq!(snapshot.token_source, TokenSource::App);
         assert!(snapshot.account_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn ad_token_and_turn_id_are_forwarded_once_to_completion() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        assert!(proxy.runtime.refresh_ad("launch").await);
+        let ad_turn_id = fake.ad_turn_id.lock().unwrap().clone().expect("turn id");
+
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            let response = client
+                .post(format!("{}/v1/chat/completions", proxy.base))
+                .bearer_auth("router-key")
+                .json(&serde_json::json!({
+                    "model": "particle",
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+        }
+
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].turn_id, ad_turn_id);
+        assert_eq!(seen[0].ad_token, "click-1");
+        assert_eq!(seen[1].turn_id, ad_turn_id);
+        assert_eq!(seen[1].ad_token, "");
+    }
+
+    #[tokio::test]
+    async fn unauthorized_me_clears_rejected_app_token_and_sets_account_error() {
+        let fake = Fake::new();
+        fake.me_unauthorized.store(true, Ordering::SeqCst);
+        let base = spawn_fake(fake).await;
+        let proxy = spawn_proxy(&base).await;
+        proxy.runtime.refresh_me().await;
+
+        assert!(proxy.runtime.token().is_none());
+        let snapshot = proxy.runtime.snapshot.read().unwrap();
+        assert_eq!(snapshot.token_source, TokenSource::None);
+        assert!(snapshot.account.is_none());
+        assert!(
+            snapshot
+                .account_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Sign in again")
+        );
     }
 }

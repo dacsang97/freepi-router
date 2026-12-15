@@ -37,8 +37,9 @@ The dot in the header is green when the router is listening, yellow while it sta
 
 ## Sign in
 
-On **Home**, read the consent text and click **Agree & sign in with GitHub**.
-The app opens GitHub in your browser and shows a one-time code. Enter it on GitHub and the app finishes signing in.
+On **Home**, read the consent text and click **Agree & sign in**.
+The app opens `freepi.ai` in your browser (sign in with GitHub, Google, or email) and shows a confirmation code. Check that the page matches the code and click **Connect**.
+If browser sign-in is unavailable, the app automatically falls back to a GitHub device code (or click **Use GitHub code**).
 The sign-in token is saved in the config file, readable only by you.
 
 If you have not signed in through the app, it also uses `FREEPI_TOKEN` or an existing

@@ -5,18 +5,19 @@
 //! headings over rounded cards of rows, one control per row.
 
 use crate::{
-    auth::TokenSource,
+    auth::{TokenSource, safe_browser_url},
     backend::{
-        AccountInfo, Backend, Command, LogEntry, LogLevel, LoginState, ModelInfo, ServerStatus,
-        Snapshot, format_interval,
+        AccountInfo, Backend, Command, LogEntry, LogLevel, LoginMethod, LoginState, ModelInfo,
+        ServerStatus, Snapshot, format_interval,
     },
     text_input::TextInput,
 };
 use chrono::Local;
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render, Rgba,
-    SharedString, Stateful, Subscription, Svg, Task, Window, div, px, rgb, svg,
+    ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ObjectFit, ParentElement, Render,
+    Rgba, SharedString, Stateful, StyledImage, Subscription, Svg, Task, Window, div, img, px, rgb,
+    svg,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -769,6 +770,17 @@ impl RouterView {
                             .rounded_full()
                             .bg(accent),
                     )
+                    .when_some(snap.ad.icon.clone(), |this, icon| {
+                        this.child(
+                            img(icon)
+                                .flex_none()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .rounded(px(6.))
+                                .object_fit(ObjectFit::Cover)
+                                .with_fallback(|| div().into_any_element()),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -835,7 +847,7 @@ impl RouterView {
                 .child(
                     button("account-signin", button_label, ButtonKind::Primary).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.send(Command::BeginLogin, Some("Opening GitHub sign-in…"), cx);
+                            this.send(Command::BeginLogin, Some("Opening FreePi sign-in…"), cx);
                         }),
                     ),
                 )
@@ -853,16 +865,24 @@ impl RouterView {
     }
 
     fn login_group(&self, login: &LoginState, cx: &mut Context<Self>) -> Div {
+        let is_web = login.method == LoginMethod::WebConnect;
         let has_code = !login.user_code.trim().is_empty();
         let waiting = login.waiting;
         let mut rows = Vec::new();
 
         if has_code {
             let code = login.user_code.clone();
-            let status = if waiting {
+            let status = if waiting && is_web {
+                "Check that freepi.ai shows this code, then click Connect. Waiting for approval…"
+            } else if waiting {
                 "Enter this code on GitHub. Waiting for approval…"
             } else {
                 "This code is no longer being polled."
+            };
+            let copy_label = if is_web {
+                "Confirmation code"
+            } else {
+                "Sign-in code"
             };
             rows.push(
                 div()
@@ -893,21 +913,28 @@ impl RouterView {
                                     .child(status),
                             ),
                     )
-                    .child(self.copy_button("login-copy-code", code, "Sign-in code", cx)),
+                    .child(self.copy_button("login-copy-code", code, copy_label, cx)),
             );
         } else if waiting {
-            rows.push(row(
-                "Requesting a sign-in code…",
-                Some("Opening GitHub in your browser.".to_string()),
-            ));
+            let (title, subtitle) = if is_web {
+                (
+                    "Starting FreePi sign-in…",
+                    "Opening freepi.ai in your browser (GitHub, Google, or email).",
+                )
+            } else {
+                (
+                    "Requesting a sign-in code…",
+                    "Opening GitHub in your browser.",
+                )
+            };
+            rows.push(row(title, Some(subtitle.to_string())));
         }
 
         if let Some(error) = &login.error {
             rows.push(notice(error.clone(), C_DANGER));
         }
 
-        let browser_ok =
-            login.browser_url.starts_with("https://") || login.browser_url.starts_with("http://");
+        let browser_ok = safe_browser_url(&login.browser_url).is_some();
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -918,9 +945,23 @@ impl RouterView {
         if waiting {
             if browser_ok {
                 let url = login.browser_url.clone();
+                let open_label = if is_web { "Open FreePi" } else { "Open GitHub" };
                 actions = actions.child(
-                    button("login-open-github", "Open GitHub", ButtonKind::Primary)
+                    button("login-open-browser", open_label, ButtonKind::Primary)
                         .on_click(cx.listener(move |_this, _, _, cx| open_url(cx, &url))),
+                );
+            }
+            if is_web {
+                actions = actions.child(
+                    button("login-use-device", "Use GitHub code", ButtonKind::Secondary).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.send(
+                                Command::BeginDeviceLogin,
+                                Some("Switching to GitHub device sign-in…"),
+                                cx,
+                            );
+                        }),
+                    ),
                 );
             }
             actions = actions.child(
@@ -931,21 +972,43 @@ impl RouterView {
                 )),
             );
         } else {
-            actions = actions
-                .child(
-                    button("login-retry", "Try again", ButtonKind::Primary).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.send(Command::BeginLogin, Some("Opening GitHub sign-in…"), cx);
-                        },
-                    )),
-                )
-                .child(
-                    button("login-dismiss", "Dismiss", ButtonKind::Secondary).on_click(
+            let retry_cmd = if is_web {
+                Command::BeginLogin
+            } else {
+                Command::BeginDeviceLogin
+            };
+            let retry_status = if is_web {
+                "Opening FreePi sign-in…"
+            } else {
+                "Opening GitHub sign-in…"
+            };
+            actions = actions.child(
+                button("login-retry", "Try again", ButtonKind::Primary).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.send(retry_cmd.clone(), Some(retry_status), cx);
+                    },
+                )),
+            );
+            if is_web {
+                actions = actions.child(
+                    button("login-use-device", "Use GitHub code", ButtonKind::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.send(Command::CancelLogin, Some("Sign-in dismissed"), cx);
+                            this.send(
+                                Command::BeginDeviceLogin,
+                                Some("Opening GitHub sign-in…"),
+                                cx,
+                            );
                         }),
                     ),
                 );
+            }
+            actions = actions.child(
+                button("login-dismiss", "Dismiss", ButtonKind::Secondary).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.send(Command::CancelLogin, Some("Sign-in dismissed"), cx);
+                    },
+                )),
+            );
         }
         rows.push(actions);
 
@@ -953,7 +1016,12 @@ impl RouterView {
             .expires_in
             .filter(|_| waiting)
             .map(|secs| format!("valid ~{} min", secs.div_ceil(60)));
-        group("Sign in with GitHub", hint, rows)
+        let title = if is_web {
+            "Sign in to FreePi"
+        } else {
+            "Sign in with GitHub"
+        };
+        group(title, hint, rows)
     }
 
     fn account_actions(&self, cx: &mut Context<Self>) -> Div {
@@ -992,12 +1060,12 @@ impl RouterView {
             } else {
                 "Also picks up FREEPI_TOKEN or an existing FreePi CLI sign-in."
             };
-            return group(
-                "Account",
-                None,
-                self.consent_rows("Agree & sign in with GitHub", cx),
-            )
-            .child(caption(note));
+            let mut rows = Vec::new();
+            if let Some(error) = &snap.account_error {
+                rows.push(notice(error.clone(), C_DANGER));
+            }
+            rows.extend(self.consent_rows("Agree & sign in", cx));
+            return group("Account", None, rows).child(caption(note));
         }
 
         let mut rows = Vec::new();
@@ -1055,7 +1123,7 @@ impl RouterView {
             let label = if source == TokenSource::App {
                 "Agree & sign in again"
             } else {
-                "Agree & sign in with GitHub"
+                "Agree & sign in"
             };
             section = section.child(div().h(px(12.))).child(group(
                 "Sign in again",

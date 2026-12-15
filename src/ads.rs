@@ -28,9 +28,7 @@ pub struct AdCreative {
     pub cta: String,
     #[serde(default)]
     pub accent: String,
-    /// Present for desktop/web clients. This build renders the text
-    /// creative, so the image fields are parsed but not painted.
-    #[allow(dead_code)]
+    /// Present for desktop/web clients; rendered as the sponsor icon when valid.
     #[serde(default)]
     pub icon_url: Option<String>,
     #[allow(dead_code)]
@@ -60,9 +58,30 @@ impl AdNext {
     }
 
     pub fn click_url(&self) -> Option<&str> {
-        let url = self.click_url.trim();
-        (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+        safe_http_url(&self.click_url)
     }
+
+    pub fn icon_url(&self) -> Option<&str> {
+        self.creative.icon_url.as_deref().and_then(safe_http_url)
+    }
+}
+
+fn safe_http_url(raw: &str) -> Option<&str> {
+    let url = raw.trim();
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+}
+
+/// Convert POSIX `LC_ALL` / `LANG` values like `en_US.UTF-8` into BCP-47 tags
+/// like `en-US`, falling back to `en-US` for `C`/`POSIX`/empty values.
+pub fn normalize_locale(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return "en-US".to_string();
+    };
+    let base = raw.split(['.', '@']).next().unwrap_or("").trim();
+    if base.is_empty() || base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix") {
+        return "en-US".to_string();
+    }
+    base.replace('_', "-")
 }
 
 /// FreePi's ad service speaks Node's `process.platform` names, not Rust's
@@ -91,8 +110,21 @@ fn client_arch(arch: &str) -> &str {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct AdFetchError {
+    pub status: Option<reqwest::StatusCode>,
+    pub message: String,
+}
+
+impl AdFetchError {
+    pub fn is_unauthorized(&self) -> bool {
+        self.status == Some(reqwest::StatusCode::UNAUTHORIZED)
+    }
+}
+
 /// Fetch the current banner ad. `Ok(None)` is the server's "no ad right now"
 /// (204) answer.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_next(
     client: &reqwest::Client,
     base_url: &str,
@@ -100,8 +132,10 @@ pub async fn fetch_next(
     client_version: &str,
     trigger: &str,
     timezone: &str,
+    locale: &str,
     session_id: &str,
-) -> Result<Option<AdNext>, String> {
+    turn_id: &str,
+) -> Result<Option<AdNext>, AdFetchError> {
     let url = format!(
         "{}/ads/next?slot=banner",
         base_url.trim().trim_end_matches('/')
@@ -110,12 +144,12 @@ pub async fn fetch_next(
         .get(url)
         .bearer_auth(token)
         .header("x-session-id", session_id)
-        .header("x-turn-id", uuid::Uuid::new_v4().to_string())
+        .header("x-turn-id", turn_id)
         .header("x-client-version", client_version)
         .header("x-client-os", client_platform(std::env::consts::OS))
         .header("x-client-arch", client_arch(std::env::consts::ARCH))
         .header("x-client-timezone", timezone)
-        .header("x-client-locale", "en-US")
+        .header("x-client-locale", locale)
         .header("x-ad-trigger", trigger)
         .header("x-ad-layout", "2")
         // Do not send the user's prompt or replies to the ad service. The
@@ -129,7 +163,10 @@ pub async fn fetch_next(
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("Could not reach FreePi ads: {e}"))?;
+        .map_err(|e| AdFetchError {
+            status: None,
+            message: format!("Could not reach FreePi ads: {e}"),
+        })?;
 
     let status = response.status();
     if status == reqwest::StatusCode::NO_CONTENT {
@@ -147,16 +184,84 @@ pub async fn fetch_next(
                     .map(str::to_string)
             })
             .filter(|message| !message.trim().is_empty());
-        return Err(match detail {
-            Some(message) => format!("Ads returned HTTP {status}: {message}"),
-            None => format!("Ads returned HTTP {status}."),
+        return Err(AdFetchError {
+            status: Some(status),
+            message: match detail {
+                Some(message) => format!("Ads returned HTTP {status}: {message}"),
+                None => format!("Ads returned HTTP {status}."),
+            },
         });
     }
     response
         .json::<AdNext>()
         .await
         .map(Some)
-        .map_err(|e| format!("Ads returned an unexpected reply: {e}"))
+        .map_err(|e| AdFetchError {
+            status: None,
+            message: format!("Ads returned an unexpected reply: {e}"),
+        })
+}
+
+const MAX_ICON_BYTES: usize = 512 * 1024;
+
+/// Fetch and validate an ad icon image without following redirects.
+pub async fn fetch_icon(
+    client: &reqwest::Client,
+    url: &str,
+) -> Option<(gpui::ImageFormat, Vec<u8>)> {
+    let url = safe_http_url(url)?;
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if let Some(len) = response.content_length()
+        && len as usize > MAX_ICON_BYTES
+    {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        });
+    let format = content_type
+        .as_deref()
+        .and_then(gpui::ImageFormat::from_mime_type)
+        .or_else(|| image_format_from_url(url))?;
+    let bytes = response.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    Some((format, bytes.to_vec()))
+}
+
+fn image_format_from_url(url: &str) -> Option<gpui::ImageFormat> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let ext = std::path::Path::new(parsed.path())
+        .extension()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(gpui::ImageFormat::Png),
+        "jpg" | "jpeg" => Some(gpui::ImageFormat::Jpeg),
+        "webp" => Some(gpui::ImageFormat::Webp),
+        "gif" => Some(gpui::ImageFormat::Gif),
+        "svg" => Some(gpui::ImageFormat::Svg),
+        "ico" => Some(gpui::ImageFormat::Ico),
+        "bmp" => Some(gpui::ImageFormat::Bmp),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -288,5 +393,32 @@ mod tests {
         .unwrap();
         assert_eq!(ad.headline(), "FreePi sponsor");
         assert_eq!(ad.source_label(), "FreePi");
+    }
+
+    #[test]
+    fn locale_normalization_handles_posix_and_empty_values() {
+        assert_eq!(normalize_locale(Some("en_US.UTF-8")), "en-US");
+        assert_eq!(normalize_locale(Some("vi_VN.UTF-8")), "vi-VN");
+        assert_eq!(normalize_locale(Some("C.UTF-8")), "en-US");
+        assert_eq!(normalize_locale(Some("POSIX")), "en-US");
+        assert_eq!(normalize_locale(None), "en-US");
+    }
+
+    #[test]
+    fn icon_url_rejects_non_http_schemes() {
+        let ad: AdNext = serde_json::from_value(serde_json::json!({
+            "ad_id": "a",
+            "click_token": "c",
+            "creative": { "icon_url": "https://cdn.example.test/icon.png" }
+        }))
+        .unwrap();
+        assert_eq!(ad.icon_url(), Some("https://cdn.example.test/icon.png"));
+        let bad: AdNext = serde_json::from_value(serde_json::json!({
+            "ad_id": "a",
+            "click_token": "c",
+            "creative": { "icon_url": "file:///etc/passwd" }
+        }))
+        .unwrap();
+        assert_eq!(bad.icon_url(), None);
     }
 }

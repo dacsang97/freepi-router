@@ -1,9 +1,12 @@
 //! FreePi sign-in helpers.
 //!
-//! The app deliberately reuses the exact public flow `free-pi-cli` uses:
-//! GitHub device flow (`POST /auth/github/device`), consent (`POST /auth/consent`),
-//! then polling (`POST /auth/token`). It also accepts a token the user already
-//! has through `FREEPI_TOKEN` or `~/.free-pi/agent/credentials.json`.
+//! Primary flow matches `free-pi-cli`: browser "Connect this terminal" sign-in
+//! (`POST /auth/connect/start`, then polling `POST /auth/connect/poll` while
+//! the user signs in on `freepi.ai` with GitHub, Google, or email). When web
+//! connect is unavailable or the user chooses it, falls back to the GitHub
+//! device flow (`POST /auth/github/device`, `POST /auth/consent`,
+//! `POST /auth/token`). Also accepts an existing token through `FREEPI_TOKEN`
+//! or `~/.free-pi/agent/credentials.json`.
 
 use crate::config::{self, AppConfig};
 use serde::Deserialize;
@@ -204,6 +207,26 @@ pub fn device_report() -> (Option<String>, Option<String>) {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct ConnectStart {
+    pub session_id: String,
+    pub poll_secret: String,
+    pub confirm_code: String,
+    pub connect_url: String,
+    #[serde(default = "default_connect_expires")]
+    pub expires_in: u64,
+    #[serde(default = "default_connect_interval")]
+    pub interval: u64,
+}
+
+fn default_connect_expires() -> u64 {
+    1800
+}
+
+fn default_connect_interval() -> u64 {
+    2
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeviceStart {
     pub session_id: String,
     pub user_code: String,
@@ -230,10 +253,39 @@ impl DeviceStart {
     }
 }
 
+/// Returns `raw` without ASCII control characters when it is an http(s) URL
+/// with no whitespace, matching `free-pi-cli`'s safe-URL check while allowing
+/// `http://` for local test/mirror upstreams.
+pub fn safe_browser_url(raw: &str) -> Option<String> {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if !(cleaned.starts_with("https://") || cleaned.starts_with("http://")) {
+        return None;
+    }
+    if cleaned.chars().any(char::is_whitespace) {
+        return None;
+    }
+    reqwest::Url::parse(&cleaned)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .map(|_| cleaned)
+}
+
 #[derive(Clone, Debug)]
 pub enum TokenPoll {
     Pending { retry_after: Option<u64> },
     Token(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum PollFailure {
+    Transient(String),
+    Terminal(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum ConnectStartError {
+    Fallback(String),
+    Terminal(String),
 }
 
 fn base_url(base_url: &str) -> String {
@@ -265,6 +317,53 @@ async fn json_body(response: reqwest::Response) -> serde_json::Value {
         .json::<serde_json::Value>()
         .await
         .unwrap_or_else(|_| serde_json::Value::Null)
+}
+
+/// `POST /auth/connect/start`: FreePi web "Connect this terminal" sign-in.
+/// Consent is recorded by this call, so no separate `/auth/consent` call is needed.
+pub async fn start_connect(
+    client: &reqwest::Client,
+    base: &str,
+) -> Result<ConnectStart, ConnectStartError> {
+    let url = format!("{}/auth/connect/start", base_url(base));
+    let response = client
+        .post(url)
+        .timeout(Duration::from_secs(12))
+        .json(&serde_json::json!({
+            "consent_version": config::CONSENT_VERSION,
+            "client": {
+                "os": std::env::consts::OS,
+                "cli_version": format!("freepi-router/{}", config::APP_VERSION),
+            }
+        }))
+        .send()
+        .await
+        .map_err(|e| ConnectStartError::Fallback(format!("Can't reach FreePi: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = json_body(response).await;
+        let code = body.get("code").and_then(serde_json::Value::as_str);
+        if code == Some("region_unavailable") {
+            return Err(ConnectStartError::Terminal(error_text(status, &body)));
+        }
+        return Err(ConnectStartError::Fallback(error_text(status, &body)));
+    }
+    let mut connect = response.json::<ConnectStart>().await.map_err(|e| {
+        ConnectStartError::Fallback(format!("FreePi returned an unexpected sign-in reply: {e}"))
+    })?;
+    let Some(safe_url) = safe_browser_url(&connect.connect_url) else {
+        return Err(ConnectStartError::Fallback(
+            "FreePi web sign-in did not return a valid link.".to_string(),
+        ));
+    };
+    connect.connect_url = safe_url;
+    connect.confirm_code = connect
+        .confirm_code
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    Ok(connect)
 }
 
 /// `POST /auth/github/device` with the poll-secret opt-in.
@@ -314,13 +413,52 @@ pub async fn submit_consent(
     Ok(())
 }
 
+/// `POST /auth/connect/poll` (web connect poll endpoint).
+/// Uses a 120s timeout because the server claims delivery before signing the JWT;
+/// a shorter timeout could fire mid-claim and trigger `409 already_used` on retry.
+pub async fn poll_connect(
+    client: &reqwest::Client,
+    base: &str,
+    session_id: &str,
+    poll_secret: &str,
+) -> Result<TokenPoll, PollFailure> {
+    poll_endpoint(
+        client,
+        base,
+        "/auth/connect/poll",
+        session_id,
+        Some(poll_secret),
+        Duration::from_secs(120),
+    )
+    .await
+}
+
 /// `POST /auth/token` (the device-flow poll endpoint).
 pub async fn poll_token(
     client: &reqwest::Client,
     base: &str,
     session_id: &str,
     poll_secret: Option<&str>,
-) -> Result<TokenPoll, String> {
+) -> Result<TokenPoll, PollFailure> {
+    poll_endpoint(
+        client,
+        base,
+        "/auth/token",
+        session_id,
+        poll_secret,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn poll_endpoint(
+    client: &reqwest::Client,
+    base: &str,
+    endpoint: &str,
+    session_id: &str,
+    poll_secret: Option<&str>,
+    timeout: Duration,
+) -> Result<TokenPoll, PollFailure> {
     let (timezone, locale) = device_report();
     let mut payload = serde_json::json!({ "session_id": session_id });
     if let Some(secret) = poll_secret.filter(|s| !s.is_empty()) {
@@ -333,34 +471,59 @@ pub async fn poll_token(
         payload["locale"] = serde_json::Value::String(locale);
     }
 
-    let url = format!("{}/auth/token", base_url(base));
+    let url = format!("{}{}", base_url(base), endpoint);
     let response = client
         .post(url)
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("Can't reach FreePi: {e}"))?;
+        .map_err(|e| PollFailure::Transient(format!("Can't reach FreePi: {e}")))?;
     let status = response.status();
     if !status.is_success() {
         let body = json_body(response).await;
-        if status == reqwest::StatusCode::FORBIDDEN
-            && body.get("code").and_then(serde_json::Value::as_str) == Some("consent_required")
-        {
-            return Err("FreePi did not record consent before polling.".to_string());
-        }
-        if status == reqwest::StatusCode::GONE {
-            return Err("This sign-in code expired. Start sign-in again.".to_string());
-        }
-        if status == reqwest::StatusCode::CONFLICT {
-            return Err("This sign-in was already used. Start sign-in again.".to_string());
-        }
-        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(format!(
-                "FreePi sign-in is temporarily unavailable (HTTP {status})."
+        let code = body.get("code").and_then(serde_json::Value::as_str);
+        let msg = body.get("message").and_then(serde_json::Value::as_str);
+
+        if status == reqwest::StatusCode::FORBIDDEN && code == Some("consent_required") {
+            return Err(PollFailure::Terminal(
+                "FreePi did not record consent before polling.".to_string(),
             ));
         }
-        return Err(error_text(status, &body));
+        if status == reqwest::StatusCode::FORBIDDEN && code == Some("denied") {
+            return Err(PollFailure::Terminal(
+                "Sign-in was cancelled in the browser. Start sign-in again.".to_string(),
+            ));
+        }
+        if status == reqwest::StatusCode::GONE || msg == Some("expired_token") {
+            return Err(PollFailure::Terminal(
+                "This sign-in code expired. Start sign-in again.".to_string(),
+            ));
+        }
+        if status == reqwest::StatusCode::CONFLICT || code == Some("already_used") {
+            return Err(PollFailure::Terminal(
+                "The browser sign-in completed, but the reply was lost. Start sign-in again."
+                    .to_string(),
+            ));
+        }
+        if code == Some("access_denied")
+            || (status == reqwest::StatusCode::BAD_GATEWAY
+                && code == Some("upstream_error")
+                && msg == Some("access_denied"))
+        {
+            return Err(PollFailure::Terminal(
+                "Sign-in was cancelled. Start sign-in again.".to_string(),
+            ));
+        }
+        if code == Some("account_ceiling") {
+            return Err(PollFailure::Terminal(error_text(status, &body)));
+        }
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(PollFailure::Transient(format!(
+                "FreePi sign-in is temporarily unavailable (HTTP {status})."
+            )));
+        }
+        return Err(PollFailure::Terminal(error_text(status, &body)));
     }
 
     let body = json_body(response).await;
@@ -376,7 +539,14 @@ pub async fn poll_token(
             retry_after: body.get("retry_after").and_then(serde_json::Value::as_u64),
         });
     }
-    Err("FreePi returned an unexpected sign-in reply. Try signing in again.".to_string())
+    if body.get("code").and_then(serde_json::Value::as_str) == Some("consent_required") {
+        return Err(PollFailure::Terminal(
+            "FreePi did not record consent before polling.".to_string(),
+        ));
+    }
+    Err(PollFailure::Terminal(
+        "FreePi returned an unexpected sign-in reply. Try signing in again.".to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -472,5 +642,21 @@ mod tests {
     fn token_source_labels_are_stable() {
         assert_eq!(TokenSource::App.label(), "App sign-in");
         assert_eq!(TokenSource::None.label(), "Not signed in");
+    }
+
+    #[test]
+    fn safe_browser_url_accepts_http_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            safe_browser_url("https://freepi.ai/connect#t=abc\n").as_deref(),
+            Some("https://freepi.ai/connect#t=abc")
+        );
+        assert_eq!(
+            safe_browser_url("http://127.0.0.1:8080/connect").as_deref(),
+            Some("http://127.0.0.1:8080/connect")
+        );
+        assert_eq!(safe_browser_url("javascript:alert(1)"), None);
+        assert_eq!(safe_browser_url("file:///etc/passwd"), None);
+        assert_eq!(safe_browser_url("https://freepi.ai/a b"), None);
+        assert_eq!(safe_browser_url(""), None);
     }
 }

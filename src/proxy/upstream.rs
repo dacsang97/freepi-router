@@ -133,19 +133,22 @@ async fn send_chat(
     version: &str,
     body: &Value,
 ) -> Result<reqwest::Response, ProxyError> {
-    let request = runtime
+    let mut request = runtime
         .http()
         .post(format!("{}/v1/chat/completions", runtime.base_url()))
         .bearer_auth(token)
         .header(CONTENT_TYPE, "application/json")
         .header("x-client-version", version)
         .header("x-session-id", runtime.session_id())
-        .header("x-turn-id", uuid::Uuid::new_v4().to_string())
+        .header("x-turn-id", runtime.current_turn_id())
         // Explicitly opt out of FreePi retaining the latest prompt/reply
         // pair for inline ads. The router serves arbitrary client
         // conversations and never forwards their text to the ad service.
-        .header("x-ad-context", "none")
-        .json(body);
+        .header("x-ad-context", "none");
+    if let Some(ad_token) = runtime.take_rendered_ad_token() {
+        request = request.header("x-freepi-ad-token", ad_token);
+    }
+    let request = request.json(body);
 
     tokio::time::timeout(HEADER_TIMEOUT, request.send())
         .await
@@ -187,6 +190,11 @@ pub async fn send_upstream(
     loop {
         let response = send_chat(runtime, &token, &version, &body).await?;
         let status = response.status().as_u16();
+
+        if status == 401 {
+            runtime.handle_unauthorized(resolved.source, &token);
+            return Ok(Upstream::Live(response));
+        }
 
         if status == 403 {
             let buffered = buffer(response).await?;
