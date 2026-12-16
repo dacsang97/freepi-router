@@ -23,6 +23,7 @@ use gpui::{
 use std::{sync::Arc, time::Duration};
 
 mod clients;
+mod marquee;
 
 // ---------------------------------------------------------------------------
 // Theme (Atom One Dark family)
@@ -127,6 +128,26 @@ fn button_with_icon(
             this.child(icon(name, 13., foreground))
         })
         .child(label.into())
+}
+
+fn icon_button(id: &'static str, icon_name: &str, kind: ButtonKind) -> Stateful<Div> {
+    let (background, hover, foreground) = match kind {
+        ButtonKind::Primary => (C_ACCENT, C_ACCENT_HOVER, C_ON_ACCENT),
+        ButtonKind::Secondary => (C_CONTROL, C_CONTROL_HOVER, C_TEXT),
+        ButtonKind::Danger => (C_CONTROL, C_DANGER_FILL, C_DANGER),
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .rounded(px(5.))
+        .bg(color(background))
+        .cursor_pointer()
+        .hover(move |style| style.bg(color(hover)))
+        .child(icon(icon_name, 12., foreground))
 }
 
 fn switch(id: &'static str, on: bool) -> Stateful<Div> {
@@ -405,6 +426,10 @@ fn capitalize(text: &str) -> String {
     }
 }
 
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn money(value: f64) -> String {
     format!("${value:.2}")
 }
@@ -454,7 +479,11 @@ pub struct RouterView {
     model_search: Entity<TextInput>,
     _events: Task<()>,
     _clock: Task<()>,
+    _marquee: Task<()>,
     _visibility: Option<Subscription>,
+    marquee_paused: bool,
+    marquee_offset_px: f32,
+    last_marquee_ad_token: Option<String>,
 }
 
 impl RouterView {
@@ -470,6 +499,15 @@ impl RouterView {
                 let snapshot = events_backend.snapshot();
                 if this
                     .update(cx, |this, cx| {
+                        let next_token = snapshot
+                            .ad
+                            .current
+                            .as_ref()
+                            .map(|ad| ad.click_token.clone());
+                        if next_token != this.last_marquee_ad_token {
+                            this.last_marquee_ad_token = next_token;
+                            this.marquee_offset_px = 0.0;
+                        }
                         this.snapshot = snapshot;
                         cx.notify();
                     })
@@ -490,6 +528,24 @@ impl RouterView {
                 }
             }
         });
+        let marquee = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        if !this.marquee_paused {
+                            this.marquee_offset_px += 1.2;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let port_input = cx.new(|cx| TextInput::new(cx, snapshot.port.to_string(), "8787"));
         let base_url_input =
             cx.new(|cx| TextInput::new(cx, snapshot.base_url.clone(), "https://api.freepi.ai"));
@@ -503,6 +559,11 @@ impl RouterView {
         let model_search = cx.new(|cx| TextInput::new(cx, "", "Search models"));
         // The model picker filters as you type, so repaint on every edit.
         cx.observe(&model_search, |_, _, cx| cx.notify()).detach();
+        let last_marquee_ad_token = snapshot
+            .ad
+            .current
+            .as_ref()
+            .map(|ad| ad.click_token.clone());
         Self {
             backend,
             snapshot,
@@ -516,7 +577,11 @@ impl RouterView {
             model_search,
             _events: events,
             _clock: clock,
+            _marquee: marquee,
             _visibility: None,
+            marquee_paused: false,
+            marquee_offset_px: 0.0,
+            last_marquee_ad_token,
         }
     }
 
@@ -688,89 +753,107 @@ impl RouterView {
             )
     }
 
-    /// Sponsor card pinned under every tab. This is the ad impression surface.
+    /// Single-line sponsor ticker pinned under every tab. This is the ad impression surface.
     fn render_sponsor(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
         let signed_in = snap.token_source.is_signed_in();
         let ad = snap.ad.current.as_ref();
         let accent = ad
             .and_then(|ad| hex_color(&ad.creative.accent))
-            .unwrap_or_else(|| color(C_SWITCH_OFF));
+            .unwrap_or_else(|| color(C_ACCENT));
 
-        let (label, headline, body) = match ad {
+        let ticker_text = match ad {
             Some(ad) => {
                 let brand = ad
                     .creative
                     .brand_name
-                    .clone()
-                    .filter(|brand| !brand.trim().is_empty())
-                    .unwrap_or_else(|| ad.source_label().to_string());
-                let body = if ad.creative.body.trim().is_empty() {
-                    "Sponsored message from FreePi".to_string()
-                } else {
-                    ad.creative.body.clone()
-                };
-                (
-                    format!("Sponsored · {brand}"),
-                    ad.headline().to_string(),
-                    body,
-                )
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|brand| !brand.is_empty())
+                    .unwrap_or_else(|| ad.source_label());
+                let headline = collapse_whitespace(ad.headline());
+                let body = collapse_whitespace(&ad.creative.body);
+                let mut parts = vec![format!("{brand} · {headline}")];
+                if !body.is_empty() {
+                    parts.push(body);
+                }
+                if ad.click_url().is_some() {
+                    let cta = ad.creative.cta.trim();
+                    let cta = if cta.is_empty() { "Open" } else { cta };
+                    parts.push(format!("▸ {cta}"));
+                }
+                parts.join("  —  ")
             }
-            None if !signed_in => (
-                "Sponsored".to_string(),
-                "Sign in to show FreePi ads".to_string(),
-                "Ads keep the router free.".to_string(),
-            ),
-            None if snap.ad.refreshing => (
-                "Sponsored".to_string(),
-                "Fetching a sponsor…".to_string(),
-                String::new(),
-            ),
-            None => (
-                "Sponsored".to_string(),
-                "No sponsor right now".to_string(),
-                snap.ad.last_error.clone().unwrap_or_else(|| {
-                    "Keep this window visible so impressions count.".to_string()
-                }),
+            None if !signed_in => {
+                "Sign in to show FreePi ads  ·  Ads keep the router free.".to_string()
+            }
+            None if snap.ad.refreshing => "Fetching a sponsor…".to_string(),
+            None => format!(
+                "No sponsor right now  ·  {}",
+                snap.ad
+                    .last_error
+                    .as_deref()
+                    .map(collapse_whitespace)
+                    .unwrap_or_else(|| "Keep this window visible so impressions count.".to_string())
             ),
         };
 
-        let mut actions = div().flex().flex_none().items_center().gap_2();
-        if let Some(ad) = ad
-            && let Some(url) = ad.click_url().map(str::to_string)
-        {
-            let cta = ad.creative.cta.trim();
-            let cta = if cta.is_empty() { "Open" } else { cta }.to_string();
-            actions = actions.child(
-                button_with_icon(
-                    "sponsor-cta",
-                    Some("external-link"),
-                    cta,
-                    ButtonKind::Primary,
-                )
-                .on_click(cx.listener(move |_this, _, _, cx| open_url(cx, &url))),
-            );
+        let mut ticker = div()
+            .id("sponsor-ticker")
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .items_center()
+            .overflow_hidden();
+        if let Some(url) = ad.and_then(|ad| ad.click_url()).map(str::to_string) {
+            ticker = ticker
+                .cursor_pointer()
+                .on_click(cx.listener(move |_this, _, _, cx| open_url(cx, &url)));
+        } else if !signed_in {
+            ticker = ticker
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Home, cx)));
         }
-        if signed_in {
-            actions = actions.child(self.refresh_ad_button("sponsor-refresh", snap, cx));
+        ticker = ticker.child(marquee::MarqueeText::new(
+            ticker_text,
+            color(if ad.is_some() { C_TEXT } else { C_MUTED }),
+            self.marquee_offset_px,
+        ));
+
+        let pause_button = icon_button(
+            "sponsor-marquee-toggle",
+            if self.marquee_paused { "play" } else { "pause" },
+            ButtonKind::Secondary,
+        )
+        .aria_label(if self.marquee_paused {
+            "Resume marquee"
         } else {
-            actions = actions.child(
-                button("sponsor-signin", "Sign in", ButtonKind::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Home, cx))),
-            );
-        }
+            "Pause marquee"
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.marquee_paused = !this.marquee_paused;
+            cx.notify();
+        }));
+
+        let refresh_button = icon_button("sponsor-refresh", "refresh", ButtonKind::Secondary)
+            .aria_label("Refresh ad")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send(Command::RefreshAd, Some("Refreshing ad…"), cx);
+            }));
 
         div()
             .flex_none()
-            .p(px(10.))
+            .px(px(10.))
+            .py(px(6.))
             .border_t_1()
             .border_color(color(C_BORDER))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .p(px(10.))
-                    .rounded(px(8.))
+                    .gap_2()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
                     .bg(color(C_CARD))
                     .border_1()
                     .border_color(color(C_BORDER_SUBTLE))
@@ -778,7 +861,7 @@ impl RouterView {
                         div()
                             .flex_none()
                             .w(px(3.))
-                            .h(px(36.))
+                            .h(px(14.))
                             .rounded_full()
                             .bg(accent),
                     )
@@ -786,46 +869,23 @@ impl RouterView {
                         this.child(
                             img(icon)
                                 .flex_none()
-                                .w(px(36.))
-                                .h(px(36.))
-                                .rounded(px(6.))
+                                .size(px(16.))
+                                .rounded(px(3.))
                                 .object_fit(ObjectFit::Cover)
                                 .with_fallback(|| div().into_any_element()),
                         )
                     })
+                    .child(pill("Sponsored", C_ACCENT))
+                    .child(ticker)
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(color(C_DIM))
-                                    .truncate()
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(C_TEXT))
-                                    .truncate()
-                                    .child(headline),
-                            )
-                            .when(!body.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(color(C_MUTED))
-                                        .truncate()
-                                        .child(body),
-                                )
-                            }),
-                    )
-                    .child(actions),
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(pause_button)
+                            .child(refresh_button),
+                    ),
             )
     }
 
@@ -1519,7 +1579,7 @@ impl RouterView {
             ],
         )
         .child(caption(
-            "Ad requests send x-ad-context: none. Prompts are never logged or shared with the ad service.",
+            "Real prompts are never logged or shared; chat forwards x-ad-context: none and ad fetches use generic rotating developer topics.",
         ));
 
         div()

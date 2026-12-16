@@ -2461,14 +2461,15 @@ mod tests {
                 .get("messages")
                 .and_then(Value::as_array)
                 .is_some_and(|msgs| {
-                    msgs.iter().any(|m| {
-                        m.get("content")
-                            .and_then(Value::as_array)
-                            .is_some_and(|parts| {
-                                parts.iter().any(|p| {
-                                    p.get("type").and_then(Value::as_str) == Some("image_url")
-                                })
-                            })
+                    msgs.iter().any(|m| match m.get("content") {
+                        Some(Value::String(s)) => s.to_ascii_lowercase().contains("data:image/"),
+                        Some(Value::Array(parts)) => parts.iter().any(|p| {
+                            p.get("type").and_then(Value::as_str) == Some("image_url")
+                                || p.get("text")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| t.to_ascii_lowercase().contains("data:image/"))
+                        }),
+                        _ => false,
                     })
                 })
         {
@@ -3259,6 +3260,40 @@ mod tests {
                         { "type": "text", "text": "describe this" },
                         { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
                     ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(fake.seen.lock().unwrap().len(), 2);
+
+        let snapshot = proxy.runtime.snapshot.read().unwrap();
+        assert!(
+            snapshot
+                .logs
+                .iter()
+                .any(|entry| entry.message.contains("1 image(s) omitted"))
+        );
+    }
+
+    #[tokio::test]
+    async fn image_input_not_allowed_redacts_inline_data_image_uris_in_text() {
+        let fake = Fake::new();
+        fake.forbid_image_input.store(true, Ordering::SeqCst);
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        let client = reqwest::Client::new();
+
+        let response = client
+            .post(format!("{}/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&serde_json::json!({
+                "model": "particle",
+                "messages": [{
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "<img src=\"data:image/png;base64,iVBORw0KGgoAAA==\"><div>ok</div>"
                 }]
             }))
             .send()

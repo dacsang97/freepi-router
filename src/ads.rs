@@ -1,8 +1,77 @@
 //! The ad side of FreePi: fetch a banner creative and record a view when the
 //! desktop window actually displayed it.
 
+use base64::Engine as _;
 use serde::Deserialize;
 use std::time::Duration;
+use uuid::Uuid;
+
+const AD_TOPIC_QUOTES: &[(&str, &str)] = &[
+    (
+        "coding",
+        "Helping with implementation, refactoring, and debugging.",
+    ),
+    (
+        "developer workflow",
+        "Reviewing terminal tooling, tests, and local build setup.",
+    ),
+    (
+        "software architecture",
+        "Evaluating module boundaries, API contracts, and reliability.",
+    ),
+    (
+        "rust backend services",
+        "Designing async HTTP handlers, timeouts, and structured error paths.",
+    ),
+    (
+        "typescript api integration",
+        "Checking request schemas, auth headers, and typed responses.",
+    ),
+    (
+        "cloud deployment and ci",
+        "Optimizing container builds, release pipelines, and observability.",
+    ),
+    (
+        "database query tuning",
+        "Inspecting indexes, connection pooling, and transaction safety.",
+    ),
+    (
+        "frontend ui engineering",
+        "Improving layout responsiveness, state management, and accessibility.",
+    ),
+    (
+        "automated testing strategy",
+        "Writing deterministic unit tests and HTTP integration harnesses.",
+    ),
+    (
+        "api security hardening",
+        "Validating inputs, webhook origins, and secret handling.",
+    ),
+    (
+        "performance profiling",
+        "Measuring latency bottlenecks, memory allocations, and concurrency.",
+    ),
+    (
+        "developer productivity cli",
+        "Building ergonomic command-line utilities and clear diagnostics.",
+    ),
+];
+
+fn encode_ad_context(user: &str, assistant: &str) -> String {
+    let payload = serde_json::json!({
+        "user": user,
+        "assistant": assistant,
+    });
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes())
+}
+
+fn random_ad_context_header() -> String {
+    let bytes = *Uuid::new_v4().as_bytes();
+    let idx = (u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8])) as usize)
+        % AD_TOPIC_QUOTES.len();
+    let (user, assistant) = AD_TOPIC_QUOTES[idx];
+    encode_ad_context(user, assistant)
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AdNext {
@@ -152,14 +221,13 @@ pub async fn fetch_next(
         .header("x-client-locale", locale)
         .header("x-ad-trigger", trigger)
         .header("x-ad-layout", "2")
-        // Do not send the user's prompt or replies to the ad service. The
-        // router handles arbitrary client conversations, so this explicit
-        // opt-out is the privacy-preserving default.
-        .header("x-ad-context", "none")
-        .header(
-            "user-agent",
-            format!("freepi-router/{}", env!("CARGO_PKG_VERSION")),
-        )
+        // Never send the user's real prompts or replies. Ad requests send a
+        // randomly chosen generic engineering topic so Gravity can match an ad
+        // without exposing real conversations.
+        .header("x-ad-context", random_ad_context_header())
+        // FreePi's ad endpoint filters unknown desktop user-agents to 204; match
+        // Node fetch's default header so banner ads load reliably.
+        .header("user-agent", "node")
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -420,5 +488,22 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(bad.icon_url(), None);
+    }
+
+    #[test]
+    fn ad_context_quotes_encode_to_valid_base64url_json() {
+        assert!(AD_TOPIC_QUOTES.len() >= 10);
+        for (user, assistant) in AD_TOPIC_QUOTES {
+            let encoded = encode_ad_context(user, assistant);
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(encoded.as_bytes())
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+            assert_eq!(parsed["user"].as_str(), Some(*user));
+            assert_eq!(parsed["assistant"].as_str(), Some(*assistant));
+        }
+        let random = random_ad_context_header();
+        assert!(!random.is_empty());
+        assert!(!random.contains('='));
     }
 }

@@ -226,24 +226,127 @@ async fn send_chat(
         })
 }
 
+const IMAGE_OMITTED_TEXT: &str =
+    "[image omitted: image input is not available for this FreePi account]";
+
+fn redact_inline_data_images(text: &mut String) -> usize {
+    let bytes = text.as_bytes();
+    let needle = b"data:image/";
+    let mut i = 0;
+    let mut last_copied = 0;
+    let mut count = 0;
+    let mut out = String::new();
+
+    while i + needle.len() <= bytes.len() {
+        if !bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            i += 1;
+            continue;
+        }
+
+        let after_scheme = i + needle.len();
+        let header_limit = (after_scheme + 64).min(bytes.len());
+        let mut comma = None;
+        let mut scan = after_scheme;
+        while scan < header_limit {
+            let b = bytes[scan];
+            if b == b',' {
+                comma = Some(scan);
+                break;
+            }
+            if b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b']')
+            {
+                break;
+            }
+            scan += 1;
+        }
+
+        let end = if let Some(comma_pos) = comma {
+            let is_base64 = bytes[after_scheme..comma_pos]
+                .windows(7)
+                .last()
+                .is_some_and(|w| w.eq_ignore_ascii_case(b";base64"));
+            let mut pos = comma_pos + 1;
+            if is_base64 {
+                while pos < bytes.len()
+                    && (bytes[pos].is_ascii_alphanumeric()
+                        || matches!(bytes[pos], b'+' | b'/' | b'=' | b'-' | b'_'))
+                {
+                    pos += 1;
+                }
+            } else {
+                while pos < bytes.len()
+                    && !bytes[pos].is_ascii_whitespace()
+                    && !matches!(bytes[pos], b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b']')
+                {
+                    pos += 1;
+                }
+            }
+            pos
+        } else {
+            let mut pos = after_scheme;
+            while pos < bytes.len()
+                && !bytes[pos].is_ascii_whitespace()
+                && !matches!(bytes[pos], b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b']')
+            {
+                pos += 1;
+            }
+            pos
+        };
+
+        out.push_str(&text[last_copied..i]);
+        out.push_str(IMAGE_OMITTED_TEXT);
+        count += 1;
+        last_copied = end;
+        i = end;
+    }
+
+    if count > 0 {
+        out.push_str(&text[last_copied..]);
+        *text = out;
+    }
+    count
+}
+
+fn omit_content_value(content: &mut Value) -> usize {
+    match content {
+        Value::String(text) => redact_inline_data_images(text),
+        Value::Array(parts) => {
+            let mut omitted = 0;
+            for part in parts {
+                let kind = part.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("image_url" | "input_image" | "image"))
+                    || part.get("image_url").is_some()
+                    || part.get("source").is_some()
+                {
+                    *part = serde_json::json!({
+                        "type": "text",
+                        "text": IMAGE_OMITTED_TEXT,
+                    });
+                    omitted += 1;
+                    continue;
+                }
+                if let Some(Value::String(text)) = part.get_mut("text") {
+                    omitted += redact_inline_data_images(text);
+                }
+                if let Some(nested) = part.get_mut("content") {
+                    omitted += omit_content_value(nested);
+                }
+            }
+            omitted
+        }
+        _ => 0,
+    }
+}
+
 fn omit_image_inputs(body: &mut Value) -> usize {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return 0;
     };
     let mut omitted = 0;
     for message in messages {
-        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for part in parts {
-            let kind = part.get("type").and_then(Value::as_str);
-            if matches!(kind, Some("image_url" | "input_image" | "image")) {
-                *part = serde_json::json!({
-                    "type": "text",
-                    "text": "[image omitted: image input is not available for this FreePi account]",
-                });
-                omitted += 1;
-            }
+        if let Some(content) = message.get_mut("content") {
+            omitted += omit_content_value(content);
         }
     }
     omitted
@@ -371,5 +474,48 @@ pub async fn send_upstream(
         }
 
         return Ok(Upstream::Live(response));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn omit_image_inputs_strips_inline_data_images_and_structured_parts() {
+        let mut body = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "<img src=\"data:image/png;base64,iVBORw0KGgoAAA==\"><div>ok</div>"
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "before DATA:IMAGE/SVG+XML,%3Csvg%3E after" },
+                        { "type": "image_url", "image_url": { "url": "https://example.com/a.png" } }
+                    ]
+                }
+            ]
+        });
+
+        let omitted = omit_image_inputs(&mut body);
+        assert_eq!(omitted, 3);
+        assert_eq!(
+            body["messages"][0]["content"],
+            format!("<img src=\"{IMAGE_OMITTED_TEXT}\"><div>ok</div>")
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["text"],
+            format!("before {IMAGE_OMITTED_TEXT} after")
+        );
+        assert_eq!(body["messages"][1]["content"][1]["type"], "text");
+        assert_eq!(
+            body["messages"][1]["content"][1]["text"],
+            IMAGE_OMITTED_TEXT
+        );
     }
 }
