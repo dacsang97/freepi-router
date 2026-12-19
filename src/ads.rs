@@ -191,6 +191,19 @@ impl AdFetchError {
     }
 }
 
+/// `reqwest` hides the real cause ("connection reset", "timed out") behind
+/// "error sending request"; walk the sources so the log shows it.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(inner) = source {
+        text.push_str(": ");
+        text.push_str(&inner.to_string());
+        source = inner.source();
+    }
+    text
+}
+
 /// Fetch the current banner ad. `Ok(None)` is the server's "no ad right now"
 /// (204) answer.
 #[allow(clippy::too_many_arguments)]
@@ -209,32 +222,46 @@ pub async fn fetch_next(
         "{}/ads/next?slot=banner",
         base_url.trim().trim_end_matches('/')
     );
-    let response = client
-        .get(url)
-        .bearer_auth(token)
-        .header("x-session-id", session_id)
-        .header("x-turn-id", turn_id)
-        .header("x-client-version", client_version)
-        .header("x-client-os", client_platform(std::env::consts::OS))
-        .header("x-client-arch", client_arch(std::env::consts::ARCH))
-        .header("x-client-timezone", timezone)
-        .header("x-client-locale", locale)
-        .header("x-ad-trigger", trigger)
-        .header("x-ad-layout", "2")
-        // Never send the user's real prompts or replies. Ad requests send a
-        // randomly chosen generic engineering topic so Gravity can match an ad
-        // without exposing real conversations.
-        .header("x-ad-context", random_ad_context_header())
-        // FreePi's ad endpoint filters unknown desktop user-agents to 204; match
-        // Node fetch's default header so banner ads load reliably.
-        .header("user-agent", "node")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| AdFetchError {
-            status: None,
-            message: format!("Could not reach FreePi ads: {e}"),
-        })?;
+    let build = || {
+        client
+            .get(url.clone())
+            .bearer_auth(token)
+            .header("x-session-id", session_id)
+            .header("x-turn-id", turn_id)
+            .header("x-client-version", client_version)
+            .header("x-client-os", client_platform(std::env::consts::OS))
+            .header("x-client-arch", client_arch(std::env::consts::ARCH))
+            .header("x-client-timezone", timezone)
+            .header("x-client-locale", locale)
+            .header("x-ad-trigger", trigger)
+            .header("x-ad-layout", "2")
+            // Never send the user's real prompts or replies. Ad requests send a
+            // randomly chosen generic engineering topic so Gravity can match an ad
+            // without exposing real conversations.
+            .header("x-ad-context", random_ad_context_header())
+            // FreePi's ad endpoint filters unknown desktop user-agents to 204; match
+            // Node fetch's default header so banner ads load reliably.
+            .header("user-agent", "node")
+            .timeout(Duration::from_secs(10))
+    };
+    // A kept-alive connection the server already closed fails the first send;
+    // a fresh connection usually works, so try once more before giving up.
+    let response = match build().send().await {
+        Ok(response) => response,
+        Err(first) if first.is_connect() || first.is_request() => {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            build().send().await.map_err(|e| AdFetchError {
+                status: None,
+                message: format!("Could not reach FreePi ads: {}", error_chain(&e)),
+            })?
+        }
+        Err(e) => {
+            return Err(AdFetchError {
+                status: None,
+                message: format!("Could not reach FreePi ads: {}", error_chain(&e)),
+            });
+        }
+    };
 
     let status = response.status();
     if status == reqwest::StatusCode::NO_CONTENT {
