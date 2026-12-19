@@ -712,9 +712,18 @@ impl Runtime {
 
     pub fn primary_ctx(&self) -> Option<AccountCtx> {
         let resolved = self.token()?;
+        let label = self
+            .snapshot
+            .read()
+            .unwrap()
+            .account
+            .as_ref()
+            .map(|account| account.handle.trim().trim_start_matches('@').to_string())
+            .filter(|handle| !handle.is_empty())
+            .map_or_else(|| "Primary".to_string(), |handle| format!("@{handle}"));
         Some(AccountCtx {
             id: PRIMARY_ACCOUNT_ID.to_string(),
-            label: "Primary".to_string(),
+            label,
             token: resolved.token,
             source: resolved.source,
         })
