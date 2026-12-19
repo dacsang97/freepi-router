@@ -17,6 +17,57 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bumped only when the FreePi consent text changes. Keep in sync with free-pi-cli.
 pub const CONSENT_VERSION: &str = "4";
 
+pub const DEFAULT_FAILOVER_COOLDOWN_SECS: u64 = 60;
+pub const MAX_FAILOVER_COOLDOWN_SECS: u64 = 3600;
+/// Rest after a 429 that every account answered and that carried no
+/// `Retry-After`. That pattern also fits a request FreePi refuses for its own
+/// sake, so the accounts are only probed again shortly, not benched.
+pub const PROBE_COOLDOWN_SECS: u64 = 5;
+/// How long an extra account that FreePi answered with 401 stays out of the pool.
+pub const REJECTED_COOLDOWN_SECS: u64 = 3600;
+
+/// An extra FreePi account kept next to the primary sign-in. Its token is only
+/// ever sent to the configured FreePi server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountConfig {
+    /// Stable handle used by `listeners[].account`. Generated when empty.
+    pub id: String,
+    pub label: String,
+    pub token: String,
+    pub enabled: bool,
+}
+
+impl Default for AccountConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            token: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// An additional local port served next to `port`.
+///
+/// `account: null` shares the pool and fails over between accounts. An account
+/// id (or `"primary"`) pins the port to that one account with no failover.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenerConfig {
+    pub port: u16,
+    pub account: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_failover_statuses() -> Vec<u16> {
+    vec![401, 429]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -41,6 +92,27 @@ pub struct AppConfig {
     pub pause_on_credit_drop: bool,
     /// Optional Discord incoming webhook URL used to alert when credits drop.
     pub discord_webhook_url: String,
+    /// Extra accounts that join the primary sign-in in the failover pool.
+    pub accounts: Vec<AccountConfig>,
+    /// Extra local ports. The main `port` always serves the whole pool.
+    pub listeners: Vec<ListenerConfig>,
+    /// Move to the next account when FreePi answers a failover status. With
+    /// one account there is nothing to move to, so this only matters once
+    /// accounts are added (adding one turns it back on).
+    #[serde(default = "default_true")]
+    pub auto_switch: bool,
+    /// Turn the app/env/CLI sign-in off without signing out.
+    #[serde(default = "default_true")]
+    pub primary_enabled: bool,
+    /// Account the pool tries first whenever it is not resting. `None` keeps
+    /// the one that last worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_account: Option<String>,
+    /// Upstream statuses that make the pool switch to the next account.
+    #[serde(default = "default_failover_statuses")]
+    pub failover_statuses: Vec<u16>,
+    /// Cooldown for a 429 without a usable `Retry-After`.
+    pub failover_cooldown_secs: u64,
 }
 
 impl Default for AppConfig {
@@ -56,6 +128,13 @@ impl Default for AppConfig {
             signed_out: false,
             pause_on_credit_drop: false,
             discord_webhook_url: String::new(),
+            accounts: Vec::new(),
+            listeners: Vec::new(),
+            auto_switch: true,
+            primary_enabled: true,
+            preferred_account: None,
+            failover_statuses: default_failover_statuses(),
+            failover_cooldown_secs: DEFAULT_FAILOVER_COOLDOWN_SECS,
         }
     }
 }
@@ -92,8 +171,68 @@ impl AppConfig {
             self.signed_out = false;
         }
         self.discord_webhook_url = self.discord_webhook_url.trim().to_string();
+        self.normalize_pool();
+    }
+
+    fn normalize_pool(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(PRIMARY_ACCOUNT_ID.to_string());
+        let mut tokens = std::collections::HashSet::new();
+        self.accounts.retain_mut(|account| {
+            account.token = account.token.trim().to_string();
+            account.label = account.label.trim().to_string();
+            account.id = account.id.trim().to_string();
+            if account.token.is_empty() || !tokens.insert(account.token.clone()) {
+                return false;
+            }
+            let url_safe = account
+                .id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+            if account.id.is_empty() || !url_safe || !seen.insert(account.id.clone()) {
+                loop {
+                    let id = format!("acc-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                    if seen.insert(id.clone()) {
+                        account.id = id;
+                        break;
+                    }
+                }
+            }
+            if account.label.is_empty() {
+                account.label = account.id.clone();
+            }
+            true
+        });
+
+        if let Some(id) = &self.preferred_account
+            && !seen.contains(id.as_str())
+        {
+            self.preferred_account = None;
+        }
+
+        let mut ports = std::collections::HashSet::new();
+        ports.insert(self.port);
+        self.listeners.retain_mut(|listener| {
+            listener.account = listener
+                .account
+                .take()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty());
+            listener.port >= 1024 && ports.insert(listener.port)
+        });
+
+        self.failover_statuses
+            .retain(|status| (400..600).contains(status));
+        self.failover_statuses.sort_unstable();
+        self.failover_statuses.dedup();
+        self.failover_cooldown_secs = self
+            .failover_cooldown_secs
+            .clamp(1, MAX_FAILOVER_COOLDOWN_SECS);
     }
 }
+
+/// Id of the sign-in resolved by `auth::resolve_token` (app, env or CLI).
+pub const PRIMARY_ACCOUNT_ID: &str = "primary";
 
 /// Validates a Discord incoming webhook URL. Empty clears the saved webhook.
 pub fn validate_discord_webhook(raw: &str) -> Result<String, String> {
@@ -349,5 +488,134 @@ mod tests {
         assert!(validate_discord_webhook("https://evil.example/api/webhooks/1/a").is_err());
         assert!(validate_discord_webhook("http://discord.com/api/webhooks/1/a").is_err());
         assert!(validate_discord_webhook("https://discord.com/channels/1").is_err());
+    }
+
+    #[test]
+    fn pool_settings_are_normalized() {
+        let mut config = AppConfig {
+            port: 8787,
+            accounts: vec![
+                AccountConfig {
+                    id: "a".into(),
+                    token: " tok-a ".into(),
+                    ..Default::default()
+                },
+                // Duplicate token, empty token and a clashing id are repaired or dropped.
+                AccountConfig {
+                    id: "b".into(),
+                    token: "tok-a".into(),
+                    ..Default::default()
+                },
+                AccountConfig {
+                    id: "c".into(),
+                    token: "".into(),
+                    ..Default::default()
+                },
+                AccountConfig {
+                    id: "a".into(),
+                    token: "tok-d".into(),
+                    ..Default::default()
+                },
+                AccountConfig {
+                    id: PRIMARY_ACCOUNT_ID.into(),
+                    token: "tok-e".into(),
+                    ..Default::default()
+                },
+            ],
+            listeners: vec![
+                ListenerConfig {
+                    port: 8787,
+                    account: None,
+                },
+                ListenerConfig {
+                    port: 80,
+                    account: None,
+                },
+                ListenerConfig {
+                    port: 9000,
+                    account: Some("  a ".into()),
+                },
+                ListenerConfig {
+                    port: 9000,
+                    account: None,
+                },
+                ListenerConfig {
+                    port: 9001,
+                    account: Some("".into()),
+                },
+            ],
+            failover_statuses: vec![429, 200, 401, 429, 700],
+            failover_cooldown_secs: 0,
+            ..Default::default()
+        };
+        config.normalize();
+        assert_eq!(config.accounts.len(), 3);
+        assert_eq!(config.accounts[0].token, "tok-a");
+        let ids: std::collections::HashSet<_> =
+            config.accounts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(
+            !ids.contains(PRIMARY_ACCOUNT_ID)
+                || config
+                    .accounts
+                    .iter()
+                    .filter(|a| a.id == PRIMARY_ACCOUNT_ID)
+                    .count()
+                    == 0
+        );
+        assert!(config.accounts.iter().all(|a| !a.label.is_empty()));
+        assert_eq!(config.listeners.len(), 2);
+        assert_eq!(config.listeners[0].account.as_deref(), Some("a"));
+        assert_eq!(config.listeners[1].account, None);
+        assert_eq!(config.failover_statuses, vec![401, 429]);
+        assert_eq!(config.failover_cooldown_secs, 1);
+    }
+
+    #[test]
+    fn auto_switch_is_on_unless_turned_off() {
+        let config: AppConfig = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(config.auto_switch);
+        let config: AppConfig = serde_json::from_str(r#"{"auto_switch": false}"#).unwrap();
+        assert!(!config.auto_switch);
+    }
+
+    #[test]
+    fn old_configs_without_pool_fields_still_load() {
+        let config: AppConfig = serde_json::from_str(r#"{"port": 9000}"#).unwrap();
+        assert!(config.accounts.is_empty());
+        assert!(config.listeners.is_empty());
+        assert_eq!(config.failover_statuses, vec![401, 429]);
+        assert_eq!(
+            config.failover_cooldown_secs,
+            DEFAULT_FAILOVER_COOLDOWN_SECS
+        );
+    }
+
+    #[test]
+    fn account_ids_are_safe_in_urls() {
+        let mut config = AppConfig {
+            accounts: vec![
+                AccountConfig {
+                    id: "my work/acc".into(),
+                    token: "a".into(),
+                    ..Default::default()
+                },
+                AccountConfig {
+                    id: "ok-1_x".into(),
+                    token: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        config.normalize();
+        assert_eq!(config.accounts[1].id, "ok-1_x");
+        assert!(
+            config.accounts[0]
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        );
+        assert_ne!(config.accounts[0].id, "my work/acc");
     }
 }

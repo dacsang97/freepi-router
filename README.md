@@ -26,7 +26,7 @@ On macOS the build compiles shaders at runtime, so you don't need the Metal tool
 
 ## The window
 
-The window has four tabs and a sponsor card that stays at the bottom of every tab.
+The window is a wide, short panel. It has four tabs on the left and a sponsor column on the right that stays visible on every tab.
 
 - **Home**: sign in, see your daily allowance, and copy the base URLs and API key.
 - **Clients**: ready-to-paste setup for Claude Code, Pi and Oh My Pi.
@@ -133,7 +133,7 @@ If you regenerate the API key, clients still using the old key get `401` right a
 
 ## Ads
 
-FreePi requires ads for free use. The sponsor card at the bottom of the window is where they appear.
+FreePi requires ads for free use. The sponsor column on the right of the window is where they appear.
 
 - Ads refresh every 10 minutes by default. Change the interval or turn auto-refresh off in **Settings → Ads**.
 - Auto-refresh also handles FreePi's `403 ads_required`: the app loads an ad and retries the request.
@@ -188,18 +188,81 @@ Environment variables:
 | `FREEPI_TOKEN` | FreePi token to use when the app has no sign-in of its own. |
 | `FREEPI_CREDENTIALS` | Path to the FreePi CLI's `credentials.json`. |
 
+## Multiple accounts and ports
+
+Besides the primary sign-in, you can add extra FreePi accounts and extra local ports.
+In the app, use **Settings → Accounts & ports**: paste a token and click **Add**; each extra
+account also has **Disable** and **Remove**. Extra ports are set in `config.json`.
+You can also edit `config.json` directly (the running app reloads `accounts`, `listeners` and the failover
+settings within a couple of seconds; no restart needed). **Settings → Accounts & ports**
+shows each account's state and each port.
+
+```json
+{
+  "accounts": [
+    { "id": "work", "label": "Work", "token": "<FreePi token>" },
+    { "id": "spare", "label": "Spare", "token": "<FreePi token>", "enabled": true }
+  ],
+  "listeners": [
+    { "port": 8788, "account": null },
+    { "port": 8789, "account": "work" },
+    { "port": 8790, "account": "primary" }
+  ],
+  "failover_statuses": [401, 429],
+  "failover_cooldown_secs": 60
+}
+```
+
+- **Accounts**: a token is the `token` from `~/.free-pi/agent/credentials.json` after signing in
+  with the FreePi CLI as that account. `id` and `label` are optional. A token issued by another
+  FreePi server than `base_url` is never used.
+- **Pool (failover)**: the main `port` and any listener with `"account": null` share all
+  accounts. The router keeps using the account that last worked. When FreePi answers a status in
+  `failover_statuses` (default `401` and `429`), that account rests and the same request is
+  retried on the next account, so the client normally never sees the error.
+  A `429` rests for its `Retry-After` (or `failover_cooldown_secs`); a `401` rests for an hour.
+  When every account is resting, the client gets a `429` with the wait time.
+- **Auto switch** (Settings and Home → All accounts) turns the failover on or off. It is on by default and turns itself back on when you add an account. Off means a 429/401 goes straight to the client.
+- **One bad request does not bench the pool:** an account only rests after a 429/401 when
+  another account got the same request through, or when FreePi sent a `Retry-After`. If every
+  account answers 429 without a `Retry-After` (a request FreePi refuses for its own reasons), they
+  only rest for 5 seconds.
+- **Both accounts failing:** if every account answers 429/401, the client gets one error: the
+  429 if any account answered 429 (with its `Retry-After`), otherwise the 401. While all accounts
+  rest, the router answers locally without calling FreePi: a 429 with the wait time, or a clear
+  "sign in again" 401 when every account was rejected. A burst of parallel requests that hit the
+  same limit puts that account to rest once.
+- **Pinned ports and `/a/<id>` URLs**: ask for one account (`"primary"` is the app/env/CLI
+  sign-in). That account is used first. With Auto switch on, the others are fallbacks when it
+  answers 429/401; with Auto switch off it never switches. Several ports run at the same time, so
+  different tools can use different accounts at once.
+- Every account has its own FreePi session, turn id and ad token. The sponsor column on
+  the right shows one card per account, and each account's impression is reported
+  only for the ad on screen, so the window has to stay visible for it to count. Credit Guard and
+  the account card still follow the primary sign-in only.
+- The local API key is the same on every port.
+
 ## Security
 
 - The router listens on `127.0.0.1` only. There is no option to expose it to your network.
 - Clients use the local API key. Your FreePi token never leaves the app.
-- One FreePi account is used with one session for the whole run.
+- Each FreePi account has its own session for the whole run. Extra account tokens are stored in the config file (owner-only) and sent only to `base_url`.
 - The app does not update itself, has no tray icon, and stops when you close the window.
 
 ## Limits
 
-- One FreePi account. No account rotation or configurable model mapping.
+- No configurable model mapping. Credit Guard and the account card cover the primary sign-in only.
 - Anthropic `thinking` blocks and server-side tools are dropped. Client-defined tools work.
 - No OpenAI Responses API (`/v1/responses`), so no Codex. No Gemini or Ollama endpoints.
 - In Anthropic streams, `message_start` reports an estimated input token count; the final
   `message_delta` carries real usage when FreePi returns it. A stream that ends early is reported as an SSE `error`.
 - If FreePi changes its consent version or sign-in flow, `CONSENT_VERSION` in `src/config.rs` and the flow in `src/auth.rs` need updating.
+
+## Development
+
+GPUI has no true hot reload, so the dev loop rebuilds and restarts the app when you save a file:
+
+```sh
+cargo install cargo-watch   # once
+cargo watch -x run          # debug build, incremental, restarts on every change
+```

@@ -1,6 +1,6 @@
 //! Local HTTP router.
 //!
-//! Two compatible front doors share one FreePi account token:
+//! Two compatible front doors share the FreePi account pool of their listener:
 //!   * OpenAI:    POST /v1/chat/completions, GET /v1/models
 //!   * Anthropic: POST /v1/messages, POST /v1/messages/count_tokens
 
@@ -8,11 +8,12 @@ pub mod anthropic;
 mod upstream;
 
 use crate::backend::{LogLevel, RequestKind, Runtime};
+use crate::pool::Scope;
 use anthropic::{AnthropicStream, estimate_input_tokens};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, State, rejection::BytesRejection},
+    extract::{DefaultBodyLimit, Extension, Path, State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -43,7 +44,7 @@ impl ProxyError {
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
-pub fn router(runtime: Arc<Runtime>) -> Router {
+pub fn router(runtime: Arc<Runtime>, scope: Scope) -> Router {
     Router::new()
         .route("/", get(root))
         .route("/health", get(health))
@@ -61,8 +62,33 @@ pub fn router(runtime: Arc<Runtime>) -> Router {
             "/v1/messages/count_tokens",
             post(count_tokens).options(options),
         )
+        // `/a/<account>/...` serves the same API pinned to one account, so a
+        // client can pick its account just by its base URL.
+        .route("/a/{account}/v1/models", get(models).options(options))
+        .route("/a/{account}/models", get(models).options(options))
+        .route(
+            "/a/{account}/v1/chat/completions",
+            post(chat_completions_for_account).options(options),
+        )
+        .route(
+            "/a/{account}/chat/completions",
+            post(chat_completions_for_account).options(options),
+        )
+        .route(
+            "/a/{account}/v1/messages",
+            post(messages_for_account).options(options),
+        )
+        .route(
+            "/a/{account}/messages",
+            post(messages_for_account).options(options),
+        )
+        .route(
+            "/a/{account}/v1/messages/count_tokens",
+            post(count_tokens).options(options),
+        )
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(Extension(scope))
         .with_state(runtime)
 }
 
@@ -314,6 +340,25 @@ async fn models(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
 
 async fn chat_completions(
     State(runtime): State<Arc<Runtime>>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    chat_completions_in(runtime, scope, headers, body).await
+}
+
+async fn chat_completions_for_account(
+    State(runtime): State<Arc<Runtime>>,
+    Path(account): Path<String>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    chat_completions_in(runtime, Scope::Account(account), headers, body).await
+}
+
+async fn chat_completions_in(
+    runtime: Arc<Runtime>,
+    scope: Scope,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -385,7 +430,7 @@ async fn chat_completions(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    match upstream::send_upstream(&runtime, value).await {
+    match upstream::send_upstream(&runtime, &scope, value).await {
         Ok(upstream) => {
             let status = upstream.status();
             if status >= 400 {
@@ -453,6 +498,25 @@ async fn chat_completions(
 
 async fn messages(
     State(runtime): State<Arc<Runtime>>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    messages_in(runtime, scope, headers, body).await
+}
+
+async fn messages_for_account(
+    State(runtime): State<Arc<Runtime>>,
+    Path(account): Path<String>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    messages_in(runtime, Scope::Account(account), headers, body).await
+}
+
+async fn messages_in(
+    runtime: Arc<Runtime>,
+    scope: Scope,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -555,7 +619,7 @@ async fn messages(
     };
     let input_estimate = estimate_input_tokens(&request);
 
-    let upstream = match upstream::send_upstream(&runtime, openai_request).await {
+    let upstream = match upstream::send_upstream(&runtime, &scope, openai_request).await {
         Ok(upstream) => upstream,
         Err(error) => {
             runtime.record_error();

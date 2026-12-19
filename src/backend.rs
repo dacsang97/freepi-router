@@ -7,7 +7,8 @@
 use crate::{
     ads::{self, AdNext},
     auth::{self, ConnectStartError, PollFailure, ResolvedToken, TokenPoll, TokenSource},
-    config::{self, APP_VERSION, AppConfig},
+    config::{self, APP_VERSION, AppConfig, PRIMARY_ACCOUNT_ID},
+    pool::{AccountCtx, AccountHealth, AccountStatus, CooldownKind, ListenerStatus, Pool, Scope},
     proxy,
 };
 use async_channel::{Receiver, Sender};
@@ -29,6 +30,7 @@ use tokio::{
 
 pub const FALLBACK_CLIENT_VERSION: &str = "0.6.28";
 pub const AD_REFRESH_PRESETS: &[u64] = &[60, 300, 600, 1800, 3600];
+const DUPLICATE_ACCOUNT: &str = "That account is already in the pool; skipped.";
 const META_TTL: Duration = Duration::from_secs(60);
 const META_REFRESH_SECS: u64 = 300;
 const ME_REFRESH_SECS: u64 = 60;
@@ -70,6 +72,23 @@ pub struct ModelInfo {
     pub free: bool,
     pub unavailable: bool,
     pub tier: Option<String>,
+}
+
+impl ModelInfo {
+    /// Sort key for lists: unlimited, free (daily), premium, other, unavailable.
+    pub fn access_rank(&self) -> u8 {
+        if self.unavailable {
+            return 4;
+        }
+        match self.access.as_deref() {
+            Some("free_unlimited") => 0,
+            Some("free") => 1,
+            Some("premium_only") => 2,
+            _ if self.free || self.tier.as_deref() == Some("regular") => 1,
+            _ if self.tier.as_deref() == Some("premium") => 2,
+            _ => 3,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -146,6 +165,14 @@ pub struct AdState {
     pub last_trigger: Option<String>,
 }
 
+/// The sponsor of one account. Every account shows its own ad.
+#[derive(Clone, Debug, Default)]
+pub struct AccountAd {
+    pub id: String,
+    pub label: String,
+    pub ad: AdState,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProxyStats {
     pub total: u64,
@@ -190,6 +217,18 @@ pub struct Snapshot {
     pub ad: AdState,
     pub server: ServerStatus,
     pub stats: ProxyStats,
+    pub accounts: Vec<AccountStatus>,
+    pub listeners: Vec<ListenerStatus>,
+    pub ads: Vec<AccountAd>,
+    /// Last result of adding an account (for example "already in the pool").
+    pub pool_notice: Option<String>,
+    /// Account the pool tries first.
+    /// Set once an account was chosen with Make primary; `None` keeps the
+    /// account that last worked (switching less is gentler on the accounts).
+    pub preferred_account: Option<String>,
+    pub auto_switch: bool,
+    /// Account details (credits, plan) by account id.
+    pub infos: Vec<(String, AccountInfo)>,
     pub logs: Vec<LogEntry>,
 }
 
@@ -218,6 +257,13 @@ impl Snapshot {
             ad: AdState::default(),
             server: ServerStatus::Starting,
             stats: ProxyStats::default(),
+            accounts: Vec::new(),
+            listeners: Vec::new(),
+            ads: Vec::new(),
+            pool_notice: None,
+            preferred_account: None,
+            auto_switch: config.auto_switch,
+            infos: Vec::new(),
             logs: Vec::new(),
         }
     }
@@ -232,10 +278,24 @@ pub enum RequestKind {
 #[derive(Clone, Debug)]
 pub enum Command {
     RefreshAd,
+    AddAccount {
+        label: String,
+        token: String,
+    },
+    RemoveAccount(String),
+    ToggleAccount(String),
+    ToggleAutoSwitch,
+    /// The pool tries this account first whenever it is not resting.
+    MakePrimary(String),
+    /// Switch the pool to this account now. It stays on it until it fails.
+    UseAccount(String),
     RefreshAccount,
     RefreshModels,
     BeginLogin,
     BeginDeviceLogin,
+    /// Browser sign-in that adds the signed-in account to the pool instead of
+    /// replacing the primary sign-in.
+    BeginAddAccountLogin,
     CancelLogin,
     SignOut,
     ToggleAutoAd,
@@ -321,6 +381,8 @@ impl Backend {
                     if let Some(port_rx) = runtime.take_port_rx() {
                         tokio::spawn(server_supervisor(runtime.clone(), port_rx));
                     }
+                    runtime.sync_pool_state();
+                    tokio::spawn(listener_supervisor(runtime.clone()));
                     tokio::spawn(tick_loop(runtime.clone()));
                     tokio::spawn({
                         let runtime = runtime.clone();
@@ -409,6 +471,7 @@ pub struct Runtime {
     login_active: AtomicBool,
     /// Serializes "commit a polled token" against cancel/sign-out.
     login_commit: StdMutex<()>,
+    login_adds_account: AtomicBool,
     turn_id: StdMutex<String>,
     rendered_ad_token: StdMutex<Option<String>>,
     credit_baseline: StdMutex<Option<CreditBaseline>>,
@@ -416,6 +479,12 @@ pub struct Runtime {
     last_completion: StdMutex<Option<String>>,
     credit_check_queued: AtomicBool,
     credit_check_running: AtomicBool,
+    pool: Pool,
+    pool_cooling: AtomicBool,
+    /// Modification time of the config file as last written or read by us.
+    config_stamp: StdMutex<Option<SystemTime>>,
+    listeners_changed: Notify,
+    listener_errors: StdMutex<std::collections::HashMap<u16, String>>,
     suppress_browser_open: bool,
     #[cfg(test)]
     opened_urls: StdMutex<Vec<String>>,
@@ -438,6 +507,7 @@ impl Runtime {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let config_path_for_stamp = config_path.clone();
         let initial_port = config.port;
         let initial_account =
             auth::resolve_token(&config).map(|resolved| auth::account_identity(&resolved.token));
@@ -468,6 +538,7 @@ impl Runtime {
             login_generation: AtomicU64::new(0),
             login_active: AtomicBool::new(false),
             login_commit: StdMutex::new(()),
+            login_adds_account: AtomicBool::new(false),
             turn_id: StdMutex::new(uuid::Uuid::new_v4().to_string()),
             rendered_ad_token: StdMutex::new(None),
             credit_baseline: StdMutex::new(None),
@@ -475,6 +546,11 @@ impl Runtime {
             last_completion: StdMutex::new(None),
             credit_check_queued: AtomicBool::new(false),
             credit_check_running: AtomicBool::new(false),
+            pool: Pool::default(),
+            pool_cooling: AtomicBool::new(false),
+            config_stamp: StdMutex::new(file_stamp(&config_path_for_stamp)),
+            listeners_changed: Notify::new(),
+            listener_errors: StdMutex::new(std::collections::HashMap::new()),
             suppress_browser_open: cfg!(test),
             #[cfg(test)]
             opened_urls: StdMutex::new(Vec::new()),
@@ -497,6 +573,14 @@ impl Runtime {
 
     pub fn auto_ad(&self) -> bool {
         self.config.read().unwrap().auto_ad
+    }
+
+    pub fn auto_switch(&self) -> bool {
+        self.config.read().unwrap().auto_switch
+    }
+
+    pub fn failover_statuses(&self) -> Vec<u16> {
+        self.config.read().unwrap().failover_statuses.clone()
     }
 
     pub fn pause_on_credit_drop(&self) -> bool {
@@ -624,6 +708,440 @@ impl Runtime {
         Some(resolved)
     }
 
+    // --- account pool -------------------------------------------------------
+
+    pub fn primary_ctx(&self) -> Option<AccountCtx> {
+        let resolved = self.token()?;
+        Some(AccountCtx {
+            id: PRIMARY_ACCOUNT_ID.to_string(),
+            label: "Primary".to_string(),
+            token: resolved.token,
+            source: resolved.source,
+        })
+    }
+
+    /// Enabled extra accounts whose token was issued by the configured server.
+    fn extra_ctxs(&self) -> Vec<AccountCtx> {
+        let config = self.config_snapshot();
+        config
+            .accounts
+            .iter()
+            .filter(|account| {
+                account.enabled && auth::token_matches_origin(&account.token, &config.base_url)
+            })
+            .map(|account| AccountCtx {
+                id: account.id.clone(),
+                label: account.label.clone(),
+                token: account.token.clone(),
+                source: TokenSource::App,
+            })
+            .collect()
+    }
+
+    fn all_ctxs(&self) -> Vec<AccountCtx> {
+        let mut all: Vec<AccountCtx> = if self.config_snapshot().primary_enabled {
+            self.primary_ctx().into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        all.extend(self.extra_ctxs());
+        all
+    }
+
+    /// Accounts a request on a listener with `scope` may try, best first.
+    /// The second value is how long until the first account is usable again
+    /// when every account of a pool is resting.
+    pub fn candidates(&self, scope: &Scope) -> (Vec<AccountCtx>, Option<Duration>) {
+        let all = self.all_ctxs();
+        match scope {
+            Scope::Account(id) => {
+                if !all.iter().any(|account| &account.id == id) {
+                    return (Vec::new(), None);
+                }
+                if !self.auto_switch() {
+                    return (
+                        all.into_iter()
+                            .filter(|account| &account.id == id)
+                            .collect(),
+                        None,
+                    );
+                }
+                // The asked-for account first, the others only as fallbacks.
+                let preferred = self.config_snapshot().preferred_account;
+                let (mut ready, shortest) =
+                    self.pool
+                        .order(all, |account| account.id.as_str(), preferred.as_deref());
+                if let Some(position) = ready.iter().position(|account| &account.id == id) {
+                    let asked = ready.remove(position);
+                    ready.insert(0, asked);
+                }
+                (ready, shortest)
+            }
+            Scope::Pool => {
+                let preferred = self.config_snapshot().preferred_account;
+                self.pool
+                    .order(all, |account| account.id.as_str(), preferred.as_deref())
+            }
+        }
+    }
+
+    pub fn session_id_for(&self, ctx: &AccountCtx) -> String {
+        if ctx.is_primary() {
+            self.session_id()
+        } else {
+            self.pool
+                .with_state(&ctx.id, |state| state.session_id.clone())
+        }
+    }
+
+    pub fn turn_id_for(&self, ctx: &AccountCtx) -> String {
+        if ctx.is_primary() {
+            self.current_turn_id()
+        } else {
+            self.pool.with_state(&ctx.id, |state| state.turn_id.clone())
+        }
+    }
+
+    fn start_turn_for(&self, ctx: &AccountCtx) -> String {
+        if ctx.is_primary() {
+            self.start_turn()
+        } else {
+            let next = uuid::Uuid::new_v4().to_string();
+            self.pool
+                .with_state(&ctx.id, |state| state.turn_id = next.clone());
+            next
+        }
+    }
+
+    pub fn take_ad_token_for(&self, ctx: &AccountCtx) -> Option<String> {
+        if ctx.is_primary() {
+            self.take_rendered_ad_token()
+        } else {
+            self.pool
+                .with_state(&ctx.id, |state| state.rendered_ad_token.take())
+        }
+    }
+
+    fn set_ad_token_for(&self, ctx: &AccountCtx, token: Option<String>) {
+        if ctx.is_primary() {
+            *self.rendered_ad_token.lock().unwrap() = token;
+        } else {
+            self.pool
+                .with_state(&ctx.id, |state| state.rendered_ad_token = token);
+        }
+    }
+
+    fn last_impression_for(&self, ctx: &AccountCtx) -> Option<(String, Instant)> {
+        if ctx.is_primary() {
+            self.last_impression.lock().unwrap().clone()
+        } else {
+            self.pool
+                .with_state(&ctx.id, |state| state.last_impression.clone())
+        }
+    }
+
+    fn set_last_impression_for(&self, ctx: &AccountCtx, value: Option<(String, Instant)>) {
+        if ctx.is_primary() {
+            *self.last_impression.lock().unwrap() = value;
+        } else {
+            self.pool
+                .with_state(&ctx.id, |state| state.last_impression = value);
+        }
+    }
+
+    pub fn note_account_request(&self, ctx: &AccountCtx) {
+        self.pool.note_request(&ctx.id);
+    }
+
+    /// True when every usable account is resting because FreePi rejected it (401).
+    pub fn pool_all_rejected(&self) -> bool {
+        let accounts = self.all_ctxs();
+        !accounts.is_empty()
+            && accounts.iter().all(|account| {
+                matches!(
+                    self.pool.cooldown_left(&account.id),
+                    Some((_, CooldownKind::Rejected))
+                )
+            })
+    }
+
+    /// A request on `ctx` succeeded: keep using it for the pool.
+    pub fn note_account_ok(&self, ctx: &AccountCtx) {
+        let had_cooldown = self.pool.cooldown_left(&ctx.id).is_some();
+        if had_cooldown {
+            self.pool.clear_cooldown(&ctx.id);
+        }
+        if self.pool.set_active(&ctx.id) || had_cooldown {
+            self.publish_pool();
+        }
+    }
+
+    /// FreePi answered `status` (a configured failover status) for `ctx`.
+    pub fn note_account_failover(
+        &self,
+        ctx: &AccountCtx,
+        status: u16,
+        retry_after: Option<Duration>,
+        next: Option<&AccountCtx>,
+        probe: bool,
+    ) {
+        // Parallel requests hitting the same limit report it once: the
+        // account is already resting, so neither restart nor repeat the log.
+        if self.pool.cooldown_left(&ctx.id).is_some() {
+            return;
+        }
+        let config = self.config_snapshot();
+        let (duration, kind) = if status == 401 {
+            (
+                Duration::from_secs(config::REJECTED_COOLDOWN_SECS),
+                CooldownKind::Rejected,
+            )
+        } else {
+            let fallback = Duration::from_secs(if probe {
+                config::PROBE_COOLDOWN_SECS
+            } else {
+                config.failover_cooldown_secs
+            });
+            (
+                retry_after
+                    .map(|wait| {
+                        wait.clamp(
+                            Duration::from_secs(1),
+                            Duration::from_secs(config::MAX_FAILOVER_COOLDOWN_SECS),
+                        )
+                    })
+                    .unwrap_or(fallback),
+                CooldownKind::RateLimited,
+            )
+        };
+        self.pool
+            .start_cooldown(&ctx.id, duration, kind, &format!("HTTP {status}"));
+        self.pool_cooling.store(true, Ordering::SeqCst);
+        let rest = format_interval(duration.as_secs());
+        let message = match next {
+            Some(next) => format!(
+                "Account {} answered HTTP {status}; resting {rest}. Switching to {}.",
+                ctx.label, next.label
+            ),
+            None if probe => format!(
+                "Every account answered HTTP {status} ({} was the last); resting {rest} before trying again.",
+                ctx.label
+            ),
+            None => format!(
+                "Account {} answered HTTP {status}; resting {rest}. No other account to switch to.",
+                ctx.label
+            ),
+        };
+        self.log(LogLevel::Warn, message);
+        self.publish_pool();
+    }
+
+    /// 401 for `ctx`. The primary sign-in keeps its original handling; an extra
+    /// account only rests, it is never deleted from the config.
+    pub fn handle_unauthorized_for(&self, ctx: &AccountCtx) {
+        if ctx.is_primary() {
+            self.handle_unauthorized(ctx.source, &ctx.token);
+        }
+    }
+
+    pub fn publish_pool(&self) -> bool {
+        let config = self.config_snapshot();
+        // "In use" is the account the next pool request would go to, whether
+        // or not a request has succeeded on it yet.
+        let active = self
+            .candidates(&Scope::Pool)
+            .0
+            .first()
+            .map(|account| account.id.clone());
+        let primary = self.primary_ctx();
+        let mut statuses = Vec::new();
+        let mut any_cooling = false;
+        let mut push = |ctx_id: &str,
+                        label: &str,
+                        detail: String,
+                        usable: bool,
+                        removable: bool,
+                        enabled: bool| {
+            let health = match self.pool.cooldown_left(ctx_id) {
+                Some((left, CooldownKind::Rejected)) => {
+                    any_cooling = true;
+                    AccountHealth::Rejected(left)
+                }
+                Some((left, CooldownKind::RateLimited)) => {
+                    any_cooling = true;
+                    AccountHealth::Cooling(left)
+                }
+                None if !enabled => AccountHealth::Disabled,
+                None if !usable => AccountHealth::Rejected(Duration::ZERO),
+                None if active.as_deref() == Some(ctx_id) => AccountHealth::Active,
+                None => AccountHealth::Ready,
+            };
+            let (requests, failovers, last_error) = self.pool.with_state(ctx_id, |state| {
+                (state.requests, state.failovers, state.last_error.clone())
+            });
+            statuses.push(AccountStatus {
+                id: ctx_id.to_string(),
+                label: label.to_string(),
+                detail,
+                removable,
+                enabled,
+                health,
+                requests,
+                failovers,
+                last_error,
+            });
+        };
+        if let Some(primary) = &primary {
+            let handle = self
+                .snapshot
+                .read()
+                .unwrap()
+                .account
+                .as_ref()
+                .map(|account| account.handle.trim().trim_start_matches('@').to_string())
+                .filter(|handle| !handle.is_empty());
+            let primary_label = handle.map_or_else(|| "Primary".to_string(), |h| format!("@{h}"));
+            push(
+                PRIMARY_ACCOUNT_ID,
+                &primary_label,
+                primary.source.label().to_string(),
+                config.primary_enabled,
+                false,
+                config.primary_enabled,
+            );
+        }
+        for account in &config.accounts {
+            let right_server = auth::token_matches_origin(&account.token, &config.base_url);
+            let detail = if !account.enabled {
+                "Disabled".to_string()
+            } else if !right_server {
+                "Token is for another FreePi server".to_string()
+            } else {
+                "Extra account".to_string()
+            };
+            push(
+                &account.id,
+                &account.label,
+                detail,
+                account.enabled && right_server,
+                true,
+                account.enabled,
+            );
+        }
+        let listener_errors = self.listener_errors.lock().unwrap().clone();
+        let listeners = config
+            .listeners
+            .iter()
+            .map(|listener| ListenerStatus {
+                port: listener.port,
+                account: listener.account.clone(),
+                error: listener_errors.get(&listener.port).cloned(),
+            })
+            .collect::<Vec<_>>();
+        // Only enabled accounts show an ad; a disabled one's card goes away.
+        let known: Vec<(String, String)> = statuses
+            .iter()
+            .filter(|status| status.enabled)
+            .map(|status| (status.id.clone(), status.label.clone()))
+            .collect();
+        let preferred = config
+            .preferred_account
+            .clone()
+            .filter(|id| statuses.iter().any(|status| &status.id == id));
+        self.publish(|snapshot| {
+            snapshot.preferred_account = preferred;
+            snapshot.accounts = statuses;
+            snapshot.listeners = listeners;
+            snapshot
+                .ads
+                .retain(|entry| known.iter().any(|(id, _)| *id == entry.id));
+            for (id, label) in known {
+                match snapshot.ads.iter_mut().find(|entry| entry.id == id) {
+                    Some(entry) => entry.label = label,
+                    None => snapshot.ads.push(AccountAd {
+                        id,
+                        label,
+                        ad: AdState::default(),
+                    }),
+                }
+            }
+        });
+        self.pool_cooling.store(any_cooling, Ordering::SeqCst);
+        any_cooling
+    }
+
+    /// Pick up edits made to `accounts`, `listeners` and the failover settings
+    /// in the config file while the app is running.
+    fn reload_pool_config_if_changed(&self) {
+        let current = file_stamp(&self.config_path);
+        {
+            let known = self.config_stamp.lock().unwrap();
+            if *known == current {
+                return;
+            }
+        }
+        *self.config_stamp.lock().unwrap() = current;
+        let raw = match std::fs::read_to_string(&self.config_path) {
+            Ok(raw) => raw,
+            Err(_) => return,
+        };
+        let mut incoming: AppConfig = match serde_json::from_str(&raw) {
+            Ok(config) => config,
+            Err(error) => {
+                self.log(
+                    LogLevel::Warn,
+                    format!("Config file changed but is not valid JSON ({error}); keeping the current settings."),
+                );
+                return;
+            }
+        };
+        incoming.normalize();
+        let before = self.config_snapshot();
+        if incoming.accounts == before.accounts
+            && incoming.listeners == before.listeners
+            && incoming.failover_statuses == before.failover_statuses
+            && incoming.failover_cooldown_secs == before.failover_cooldown_secs
+            && incoming.auto_switch == before.auto_switch
+            && incoming.primary_enabled == before.primary_enabled
+            && incoming.preferred_account == before.preferred_account
+        {
+            return;
+        }
+        let result = self.update_config(|config| {
+            config.accounts = incoming.accounts.clone();
+            config.listeners = incoming.listeners.clone();
+            config.failover_statuses = incoming.failover_statuses.clone();
+            config.failover_cooldown_secs = incoming.failover_cooldown_secs;
+            config.auto_switch = incoming.auto_switch;
+            config.primary_enabled = incoming.primary_enabled;
+            config.preferred_account = incoming.preferred_account.clone();
+        });
+        match result {
+            Ok(_) => self.log(
+                LogLevel::Info,
+                format!(
+                    "Config reloaded: {} extra account(s), {} extra port(s).",
+                    incoming.accounts.len(),
+                    incoming.listeners.len()
+                ),
+            ),
+            Err(error) => self.log(LogLevel::Error, error),
+        }
+    }
+
+    fn sync_pool_state(&self) {
+        let mut keep: Vec<String> = self
+            .config_snapshot()
+            .accounts
+            .iter()
+            .map(|account| account.id.clone())
+            .collect();
+        keep.push(PRIMARY_ACCOUNT_ID.to_string());
+        self.pool.retain(&keep);
+        self.publish_pool();
+        self.listeners_changed.notify_one();
+    }
+
     fn config_snapshot(&self) -> AppConfig {
         self.config.read().unwrap().clone()
     }
@@ -665,6 +1183,7 @@ impl Runtime {
             return Err(format!("Could not save the config: {error}"));
         }
         drop(guard);
+        *self.config_stamp.lock().unwrap() = file_stamp(&self.config_path);
         self.publish(|snapshot| {
             snapshot.port = next.port;
             snapshot.api_key = next.api_key.clone();
@@ -673,10 +1192,12 @@ impl Runtime {
             snapshot.base_url = next.base_url.clone();
             snapshot.signed_out = next.signed_out;
             snapshot.pause_on_credit_drop = next.pause_on_credit_drop;
+            snapshot.auto_switch = next.auto_switch;
             snapshot.discord_webhook_url = next.discord_webhook_url.clone();
             snapshot.token_source =
                 auth::resolve_token(&next).map_or(TokenSource::None, |resolved| resolved.source);
         });
+        self.sync_pool_state();
         Ok(next)
     }
 
@@ -694,11 +1215,14 @@ impl Runtime {
         }
         *self.last_meta_attempt.lock().unwrap() = Some(Instant::now());
         let config = self.config_snapshot();
-        let token = self.token().map(|resolved| resolved.token);
+        let token = self.all_ctxs().into_iter().next().map(|ctx| ctx.token);
         match fetch_meta(&self.http, &config.base_url, token.as_deref()).await {
             Ok(meta) => {
                 let previous_error = self.snapshot.read().unwrap().models_error.clone();
-                let models = meta.models.clone();
+                let mut models = meta.models.clone();
+                // Unlimited first, then free (daily), then premium. Stable, so
+                // the catalog's own order is kept inside each group.
+                models.sort_by_key(ModelInfo::access_rank);
                 *self.meta.lock().await = Some(meta);
                 self.publish(|snapshot| {
                     snapshot.models = models;
@@ -783,9 +1307,11 @@ impl Runtime {
                         self.evaluate_credit_guard(&resolved.token, &account);
                         self.publish(|snapshot| {
                             snapshot.token_source = source;
+                            set_info(snapshot, PRIMARY_ACCOUNT_ID, Some(account.clone()));
                             snapshot.account = Some(account);
                             snapshot.account_error = None;
                         });
+                        self.publish_pool();
                         if previous_error.is_some() {
                             self.log(LogLevel::Info, "Account is loading normally again.");
                         }
@@ -853,14 +1379,11 @@ impl Runtime {
         let Ok(_guard) = self.ad_lock.try_lock() else {
             return false;
         };
-        self.refresh_ad_inner(trigger).await
-    }
-
-    async fn refresh_ad_inner(&self, trigger: &str) -> bool {
         if !self.visible.load(Ordering::SeqCst) {
             return false;
         }
-        let Some(resolved) = self.token() else {
+        let accounts = self.all_ctxs();
+        if accounts.is_empty() {
             self.publish(|snapshot| {
                 snapshot.ad.refreshing = false;
                 snapshot.ad.last_error = Some("Sign in to load FreePi ads.".to_string());
@@ -870,7 +1393,65 @@ impl Runtime {
                 "Refresh ad skipped: no FreePi account is signed in.",
             );
             return false;
-        };
+        }
+        // Each account's ad is shown in its own card, so each impression is
+        // for an ad that is on screen.
+        let mut any = false;
+        for ctx in accounts {
+            // A rejected account cannot load an ad; skip it until it is retried.
+            if matches!(
+                self.pool.cooldown_left(&ctx.id),
+                Some((_, CooldownKind::Rejected))
+            ) {
+                continue;
+            }
+            any |= self.refresh_ad_inner(trigger, ctx).await;
+        }
+        any
+    }
+
+    /// Run the ad refresh for one account. `snapshot.ad` is the working copy
+    /// of that account's ad state while it runs; the result is stored in
+    /// `snapshot.ads` and `snapshot.ad` goes back to the main account's ad.
+    async fn refresh_ad_inner(&self, trigger: &str, ctx: AccountCtx) -> bool {
+        self.publish(|snapshot| {
+            snapshot.ad = snapshot
+                .ads
+                .iter()
+                .find(|entry| entry.id == ctx.id)
+                .map(|entry| entry.ad.clone())
+                .unwrap_or_default();
+        });
+        let ok = self.refresh_ad_core(trigger, ctx.clone()).await;
+        self.publish(|snapshot| {
+            let ad = std::mem::take(&mut snapshot.ad);
+            match snapshot.ads.iter_mut().find(|entry| entry.id == ctx.id) {
+                Some(entry) => {
+                    entry.label = ctx.label.clone();
+                    entry.ad = ad;
+                }
+                None => snapshot.ads.push(AccountAd {
+                    id: ctx.id.clone(),
+                    label: ctx.label.clone(),
+                    ad,
+                }),
+            }
+            snapshot.ad = snapshot
+                .ads
+                .iter()
+                .find(|entry| entry.id == PRIMARY_ACCOUNT_ID)
+                .or_else(|| snapshot.ads.first())
+                .map(|entry| entry.ad.clone())
+                .unwrap_or_default();
+        });
+        ok
+    }
+
+    async fn refresh_ad_core(&self, trigger: &str, resolved: AccountCtx) -> bool {
+        if !self.visible.load(Ordering::SeqCst) {
+            return false;
+        }
+        let ctx = resolved.clone();
 
         *self.last_ad_attempt.lock().unwrap() = Some(Instant::now());
         let config = self.config_snapshot();
@@ -889,13 +1470,13 @@ impl Runtime {
         let timezone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
         let (_, raw_locale) = auth::device_report();
         let locale = ads::normalize_locale(raw_locale.as_deref());
-        let turn_id = self.start_turn();
+        let turn_id = self.start_turn_for(&ctx);
         self.publish(|snapshot| {
             snapshot.ad.refreshing = true;
             snapshot.ad.last_trigger = Some(trigger.to_string());
         });
 
-        let session_id = self.session_id();
+        let session_id = self.session_id_for(&ctx);
         let fetched = ads::fetch_next(
             &self.http,
             &config.base_url,
@@ -921,7 +1502,7 @@ impl Runtime {
                 }
                 let source_label = ad.source_label().to_string();
                 let headline = ad.headline().to_string();
-                *self.rendered_ad_token.lock().unwrap() = Some(ad.click_token.clone());
+                self.set_ad_token_for(&ctx, Some(ad.click_token.clone()));
                 self.publish(|snapshot| {
                     snapshot.ad.current = Some(ad.clone());
                     snapshot.ad.icon = None;
@@ -943,14 +1524,20 @@ impl Runtime {
                             let mut changed = false;
                             {
                                 let mut snapshot = snapshot_lock.write().unwrap();
-                                if snapshot
-                                    .ad
-                                    .current
-                                    .as_ref()
-                                    .is_some_and(|cur| cur.click_token == expected_token)
-                                {
-                                    snapshot.ad.icon = Some(image);
+                                let matches = |ad: &AdState| {
+                                    ad.current
+                                        .as_ref()
+                                        .is_some_and(|cur| cur.click_token == expected_token)
+                                };
+                                if matches(&snapshot.ad) {
+                                    snapshot.ad.icon = Some(image.clone());
                                     changed = true;
+                                }
+                                for entry in snapshot.ads.iter_mut() {
+                                    if matches(&entry.ad) {
+                                        entry.ad.icon = Some(image.clone());
+                                        changed = true;
+                                    }
                                 }
                             }
                             if changed {
@@ -983,8 +1570,10 @@ impl Runtime {
                             snapshot.ad.last_impression_error = None;
                             snapshot.ad.impression_count += 1;
                         });
-                        *self.last_impression.lock().unwrap() =
-                            Some((ad.ad_id.clone(), Instant::now()));
+                        self.set_last_impression_for(
+                            &ctx,
+                            Some((ad.ad_id.clone(), Instant::now())),
+                        );
                         self.log(
                             LogLevel::Ad,
                             if result.fired_pixel {
@@ -1009,7 +1598,7 @@ impl Runtime {
                 }
             }
             Ok(None) => {
-                *self.rendered_ad_token.lock().unwrap() = None;
+                self.set_ad_token_for(&ctx, None);
                 self.publish(|snapshot| {
                     snapshot.ad.current = None;
                     snapshot.ad.icon = None;
@@ -1022,7 +1611,7 @@ impl Runtime {
             }
             Err(error) => {
                 if error.is_unauthorized() {
-                    self.handle_unauthorized(resolved.source, &resolved.token);
+                    self.handle_unauthorized_for(&ctx);
                     return false;
                 }
                 self.publish(|snapshot| {
@@ -1038,8 +1627,8 @@ impl Runtime {
         }
     }
 
-    pub async fn refresh_ad_for_request(&self) -> bool {
-        if !self.auto_ad() || !self.visible.load(Ordering::SeqCst) || self.token().is_none() {
+    pub async fn refresh_ad_for_request(&self, ctx: &AccountCtx) -> bool {
+        if !self.auto_ad() || !self.visible.load(Ordering::SeqCst) {
             return false;
         }
         let _guard = self.ad_lock.lock().await;
@@ -1050,25 +1639,21 @@ impl Runtime {
             .snapshot
             .read()
             .unwrap()
-            .ad
-            .current
-            .as_ref()
-            .map(|ad| ad.ad_id.clone());
-        if let (Some(current), Some((reported_ad, reported_at))) = (
-            current,
-            self.last_impression.lock().unwrap().as_ref().cloned(),
-        ) && current == reported_ad
+            .ads
+            .iter()
+            .find(|entry| entry.id == ctx.id)
+            .and_then(|entry| entry.ad.current.as_ref().map(|ad| ad.ad_id.clone()));
+        if let (Some(current), Some((reported_ad, reported_at))) =
+            (current, self.last_impression_for(ctx))
+            && current == reported_ad
             && reported_at.elapsed() < REQUEST_AD_REUSE
         {
             return true;
         }
-        self.refresh_ad_inner("user_message").await
+        self.refresh_ad_inner("user_message", ctx.clone()).await
     }
 
-    pub async fn reset_session(&self) -> bool {
-        let Some(resolved) = self.token() else {
-            return false;
-        };
+    pub async fn reset_session(&self, resolved: &AccountCtx) -> bool {
         match self
             .http
             .post(format!("{}/session/reset", self.base_url()))
@@ -1104,6 +1689,7 @@ impl Runtime {
         self.refresh_meta().await;
         if self.token().is_some() {
             self.refresh_me().await;
+            self.refresh_extra_infos().await;
             if self.auto_ad() && self.visible.load(Ordering::SeqCst) {
                 self.refresh_ad("launch").await;
             }
@@ -1113,6 +1699,11 @@ impl Runtime {
     async fn tick(&self) {
         let now = Instant::now();
 
+        self.reload_pool_config_if_changed();
+        if self.pool_cooling.load(Ordering::SeqCst) {
+            self.publish_pool();
+        }
+
         let meta_due =
             self.last_meta_attempt.lock().unwrap().is_none_or(|last| {
                 now.duration_since(last) >= Duration::from_secs(META_REFRESH_SECS)
@@ -1121,8 +1712,7 @@ impl Runtime {
             self.refresh_meta().await;
         }
 
-        let has_token = self.token().is_some();
-        if !has_token {
+        if self.all_ctxs().is_empty() {
             return;
         }
 
@@ -1132,6 +1722,7 @@ impl Runtime {
             });
         if me_due {
             self.refresh_me().await;
+            self.refresh_extra_infos().await;
         }
 
         if self.auto_ad() && self.visible.load(Ordering::SeqCst) {
@@ -1243,6 +1834,78 @@ impl Runtime {
                     runtime.refresh_ad("user_message").await;
                 });
             }
+            Command::AddAccount { label, token } => self.add_account(label, token),
+            Command::RemoveAccount(id) => {
+                let result = self.update_config(|config| config.accounts.retain(|a| a.id != id));
+                match result {
+                    Ok(_) => self.log(LogLevel::Info, "Account removed from the pool."),
+                    Err(error) => self.log(LogLevel::Error, error),
+                }
+            }
+            Command::ToggleAutoSwitch => {
+                let on = !self.auto_switch();
+                match self.update_config(|config| config.auto_switch = on) {
+                    Ok(_) => self.log(
+                        LogLevel::Info,
+                        if on {
+                            "Auto switch on: a 429/401 moves the request to the next account."
+                        } else {
+                            "Auto switch off: 429/401 answers go straight to the client."
+                        },
+                    ),
+                    Err(error) => self.log(LogLevel::Error, error),
+                }
+            }
+            Command::UseAccount(id) => {
+                let known = self.all_ctxs().into_iter().find(|ctx| ctx.id == id);
+                let Some(ctx) = known else {
+                    return;
+                };
+                // A fixed primary would win over a manual switch, so it follows.
+                if self.config_snapshot().preferred_account.is_some() {
+                    let _ =
+                        self.update_config(|config| config.preferred_account = Some(id.clone()));
+                }
+                self.pool.set_active(&id);
+                self.publish_pool();
+                self.log(
+                    LogLevel::Info,
+                    format!(
+                        "Switched to {}: the pool uses it until it fails.",
+                        ctx.label
+                    ),
+                );
+            }
+            Command::MakePrimary(id) => {
+                let result = self.update_config(|config| {
+                    config.preferred_account = Some(id.clone());
+                });
+                match result {
+                    Ok(_) => self.log(
+                        LogLevel::Info,
+                        "Primary account changed: the pool tries it first.",
+                    ),
+                    Err(error) => self.log(LogLevel::Error, error),
+                }
+            }
+            Command::ToggleAccount(id) => {
+                let result = self.update_config(|config| {
+                    if id == PRIMARY_ACCOUNT_ID {
+                        config.primary_enabled = !config.primary_enabled;
+                    } else if let Some(account) = config.accounts.iter_mut().find(|a| a.id == id) {
+                        account.enabled = !account.enabled;
+                    }
+                });
+                if let Err(error) = result {
+                    self.log(LogLevel::Error, error);
+                } else if self.auto_ad() {
+                    // A re-enabled account gets its sponsor right away.
+                    let runtime = self.clone();
+                    tokio::spawn(async move {
+                        runtime.refresh_ad("launch").await;
+                    });
+                }
+            }
             Command::RefreshAccount => {
                 let runtime = self.clone();
                 tokio::spawn(async move {
@@ -1258,6 +1921,14 @@ impl Runtime {
             Command::BeginLogin => {
                 self.begin_login_flow(LoginMethod::WebConnect, true, false);
             }
+            Command::BeginAddAccountLogin => {
+                if self.login_active.load(Ordering::SeqCst) {
+                    return;
+                }
+                self.set_pool_notice(None);
+                self.login_adds_account.store(true, Ordering::SeqCst);
+                self.begin_login_flow(LoginMethod::WebConnect, true, false);
+            }
             Command::BeginDeviceLogin => {
                 self.begin_login_flow(LoginMethod::GitHubDevice, false, true);
             }
@@ -1267,6 +1938,7 @@ impl Runtime {
                     self.login_generation.fetch_add(1, Ordering::SeqCst);
                     self.login_active.store(false, Ordering::SeqCst);
                 }
+                self.login_adds_account.store(false, Ordering::SeqCst);
                 self.publish(|snapshot| snapshot.login = None);
                 self.log(LogLevel::Info, "Sign-in cancelled.");
             }
@@ -1525,6 +2197,166 @@ impl Runtime {
 
     // --- FreePi web connect & GitHub device sign-in -----------------------
 
+    /// Validate `token` and put it in the pool. Returns the new account id.
+    fn add_account_checked(&self, label: &str, token: &str) -> Result<String, String> {
+        let token = token.trim().to_string();
+        let label = label.trim().to_string();
+        let config = self.config_snapshot();
+        if token.is_empty() {
+            return Err("Paste a FreePi token to add an account.".to_string());
+        }
+        if !auth::token_matches_origin(&token, &config.base_url) {
+            return Err(
+                "That token was issued by another FreePi server than the one in Settings; not added."
+                    .to_string(),
+            );
+        }
+        let identity = auth::account_identity(&token);
+        let duplicate = config
+            .accounts
+            .iter()
+            .any(|a| a.token == token || auth::account_identity(&a.token) == identity)
+            || self
+                .primary_ctx()
+                .is_some_and(|p| auth::account_identity(&p.token) == identity);
+        if duplicate {
+            return Err(DUPLICATE_ACCOUNT.to_string());
+        }
+        let updated = self.update_config(|config| {
+            config.accounts.push(config::AccountConfig {
+                label,
+                token: token.clone(),
+                ..Default::default()
+            });
+            config.auto_switch = true;
+        })?;
+        Ok(updated
+            .accounts
+            .iter()
+            .find(|a| a.token == token)
+            .map(|a| a.id.clone())
+            .unwrap_or_default())
+    }
+
+    fn set_pool_notice(&self, notice: Option<String>) {
+        self.publish(|snapshot| snapshot.pool_notice = notice);
+    }
+
+    fn add_account(self: &Arc<Self>, label: String, token: String) {
+        self.set_pool_notice(None);
+        match self.add_account_checked(&label, &token) {
+            Ok(_) => {
+                self.log(LogLevel::Info, "Account added to the pool.");
+                let runtime = self.clone();
+                tokio::spawn(async move {
+                    runtime.label_unnamed_accounts().await;
+                    if runtime.auto_ad() {
+                        runtime.refresh_ad("launch").await;
+                    }
+                });
+            }
+            Err(error) => {
+                self.set_pool_notice(Some(error.clone()));
+                self.log(LogLevel::Warn, error);
+            }
+        }
+    }
+
+    /// Credits and plan of every extra account, for the account views.
+    async fn refresh_extra_infos(&self) {
+        let base_url = self.base_url();
+        for ctx in self.extra_ctxs() {
+            let response = self
+                .http
+                .get(format!("{base_url}/me"))
+                .bearer_auth(&ctx.token)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await;
+            let Ok(response) = response else { continue };
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                self.pool.start_cooldown(
+                    &ctx.id,
+                    Duration::from_secs(config::REJECTED_COOLDOWN_SECS),
+                    CooldownKind::Rejected,
+                    "HTTP 401",
+                );
+                self.pool_cooling.store(true, Ordering::SeqCst);
+                self.publish_pool();
+                continue;
+            }
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(value) = response.json::<Value>().await else {
+                continue;
+            };
+            let info = parse_account(&value, ctx.source);
+            self.publish(|snapshot| set_info(snapshot, &ctx.id, Some(info)));
+        }
+        let ids: Vec<String> = self.extra_ctxs().into_iter().map(|c| c.id).collect();
+        self.publish(|snapshot| {
+            snapshot
+                .infos
+                .retain(|(id, _)| id == PRIMARY_ACCOUNT_ID || ids.contains(id));
+        });
+    }
+
+    /// Accounts added without a label are named after their FreePi handle.
+    async fn label_unnamed_accounts(&self) {
+        let config = self.config_snapshot();
+        for account in config.accounts.iter().filter(|a| a.label == a.id) {
+            let Ok(response) = self
+                .http
+                .get(format!("{}/me", config.base_url))
+                .bearer_auth(&account.token)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            let Ok(value) = response.json::<Value>().await else {
+                continue;
+            };
+            let handle = parse_account(&value, TokenSource::App).handle;
+            let handle = handle.trim().trim_start_matches('@').to_string();
+            if handle.is_empty() {
+                continue;
+            }
+            let (id, token) = (account.id.clone(), account.token.clone());
+            let wanted = format!("@{handle}");
+            let primary_handle = self
+                .snapshot
+                .read()
+                .unwrap()
+                .account
+                .as_ref()
+                .map(|a| format!("@{}", a.handle.trim().trim_start_matches('@')));
+            let same_user = primary_handle.as_deref() == Some(wanted.as_str())
+                || config
+                    .accounts
+                    .iter()
+                    .any(|other| other.id != id && other.label == wanted);
+            if same_user {
+                let _ = self.update_config(|config| config.accounts.retain(|a| a.id != id));
+                let message = format!("{wanted} is already in the pool; skipped.");
+                self.set_pool_notice(Some(message.clone()));
+                self.log(LogLevel::Warn, message);
+                continue;
+            }
+            let _ = self.update_config(|config| {
+                if let Some(entry) = config
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.id == id && a.token == token)
+                {
+                    entry.label = format!("@{handle}");
+                }
+            });
+        }
+    }
+
     fn begin_login_flow(
         self: &Arc<Self>,
         method: LoginMethod,
@@ -1559,8 +2391,19 @@ impl Runtime {
         self.login_active.store(false, Ordering::SeqCst);
         match result {
             Ok(()) => {
+                let added = self.login_adds_account.swap(false, Ordering::SeqCst);
                 self.publish(|snapshot| snapshot.login = None);
-                self.log(LogLevel::Info, "Signed in to FreePi.");
+                if added {
+                    let before = self.config_snapshot().accounts.len();
+                    self.label_unnamed_accounts().await;
+                    if self.config_snapshot().accounts.len() >= before
+                        && self.snapshot.read().unwrap().pool_notice.is_none()
+                    {
+                        self.log(LogLevel::Info, "Account added to the pool.");
+                    }
+                } else {
+                    self.log(LogLevel::Info, "Signed in to FreePi.");
+                }
                 *self.last_me_attempt.lock().unwrap() = None;
                 *self.last_ad_attempt.lock().unwrap() = None;
                 let runtime = self.clone();
@@ -1777,6 +2620,16 @@ impl Runtime {
                     if self.login_generation.load(Ordering::SeqCst) != generation {
                         return Ok(());
                     }
+                    if self.login_adds_account.load(Ordering::SeqCst) {
+                        return match self.add_account_checked("", &token) {
+                            Err(error) if error == DUPLICATE_ACCOUNT => {
+                                self.set_pool_notice(Some(error.clone()));
+                                self.log(LogLevel::Warn, error);
+                                Ok(())
+                            }
+                            other => other.map(|_| ()),
+                        };
+                    }
                     let issuer = auth::origin(base);
                     self.update_config(|config| {
                         config.token = token.clone();
@@ -1975,6 +2828,109 @@ async fn tick_loop(runtime: Arc<Runtime>) {
     }
 }
 
+fn set_info(snapshot: &mut Snapshot, id: &str, info: Option<AccountInfo>) {
+    snapshot.infos.retain(|(known, _)| known != id);
+    if let Some(info) = info {
+        snapshot.infos.push((id.to_string(), info));
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Keeps the extra listeners from `config.listeners` bound. A port that cannot
+/// be bound is retried every few seconds and reported in the snapshot.
+async fn listener_supervisor(runtime: Arc<Runtime>) {
+    use std::collections::HashMap;
+    let mut running: HashMap<u16, (Option<String>, tokio::task::JoinHandle<()>)> = HashMap::new();
+    loop {
+        let desired = runtime.config_snapshot().listeners;
+
+        let stale: Vec<u16> = running
+            .iter()
+            .filter(|(port, (account, handle))| {
+                handle.is_finished()
+                    || !desired
+                        .iter()
+                        .any(|want| want.port == **port && &want.account == account)
+            })
+            .map(|(port, _)| *port)
+            .collect();
+        for port in stale {
+            if let Some((_, handle)) = running.remove(&port) {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+
+        let mut changed = false;
+        for want in &desired {
+            if running.contains_key(&want.port) {
+                if runtime
+                    .listener_errors
+                    .lock()
+                    .unwrap()
+                    .remove(&want.port)
+                    .is_some()
+                {
+                    changed = true;
+                }
+                continue;
+            }
+            let address = SocketAddr::from(([127, 0, 0, 1], want.port));
+            match TcpListener::bind(address).await {
+                Ok(listener) => {
+                    let scope = match &want.account {
+                        Some(id) => Scope::Account(id.clone()),
+                        None => Scope::Pool,
+                    };
+                    let label = match &want.account {
+                        Some(id) => format!("pinned to {id}"),
+                        None => "pool".to_string(),
+                    };
+                    let app = proxy::router(runtime.clone(), scope);
+                    let task_runtime = runtime.clone();
+                    let port = want.port;
+                    let handle = tokio::spawn(async move {
+                        if let Err(error) = axum::serve(listener, app).await {
+                            task_runtime
+                                .log(LogLevel::Error, format!("Port {port} stopped: {error}"));
+                        }
+                    });
+                    running.insert(want.port, (want.account.clone(), handle));
+                    runtime.listener_errors.lock().unwrap().remove(&want.port);
+                    runtime.log(
+                        LogLevel::Info,
+                        format!("Also listening on http://127.0.0.1:{} ({label})", want.port),
+                    );
+                    changed = true;
+                }
+                Err(error) => {
+                    let message = format!("127.0.0.1:{}: {error}", want.port);
+                    let previous = runtime
+                        .listener_errors
+                        .lock()
+                        .unwrap()
+                        .insert(want.port, message.clone());
+                    if previous.as_deref() != Some(message.as_str()) {
+                        runtime.log(LogLevel::Error, format!("Could not listen on {message}"));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            runtime.publish_pool();
+        }
+
+        tokio::select! {
+            _ = runtime.listeners_changed.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+    }
+}
+
 async fn server_supervisor(runtime: Arc<Runtime>, mut port_rx: watch::Receiver<u16>) {
     let mut port = *port_rx.borrow_and_update();
     loop {
@@ -1986,7 +2942,7 @@ async fn server_supervisor(runtime: Arc<Runtime>, mut port_rx: watch::Receiver<u
                     LogLevel::Info,
                     format!("Router listening on http://127.0.0.1:{port}"),
                 );
-                let app = proxy::router(runtime.clone());
+                let app = proxy::router(runtime.clone(), Scope::Pool);
                 tokio::select! {
                     result = axum::serve(listener, app) => {
                         if let Err(error) = result {
@@ -2217,6 +3173,8 @@ mod tests {
         ad_token: String,
     }
 
+    type LimitedTokens = std::collections::HashMap<String, (StatusCode, Option<String>)>;
+
     #[derive(Clone)]
     struct Fake {
         seen: Arc<StdMutex<Vec<SeenRequest>>>,
@@ -2241,6 +3199,8 @@ mod tests {
         chat_error: Arc<StdMutex<Option<(StatusCode, Value)>>>,
         logout_calls: Arc<AtomicUsize>,
         logout_auth: Arc<StdMutex<Option<String>>>,
+        /// Bearer token -> (status, Retry-After) answered before anything else.
+        limited: Arc<StdMutex<LimitedTokens>>,
     }
 
     impl Fake {
@@ -2268,6 +3228,7 @@ mod tests {
                 chat_error: Arc::new(StdMutex::new(None)),
                 logout_calls: Arc::new(AtomicUsize::new(0)),
                 logout_auth: Arc::new(StdMutex::new(None)),
+                limited: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             }
         }
     }
@@ -2443,6 +3404,26 @@ mod tests {
             ad_token: header("x-freepi-ad-token"),
         });
 
+        let bearer = header("authorization")
+            .strip_prefix("Bearer ")
+            .unwrap_or("")
+            .to_string();
+        if let Some((status, retry_after)) = state.limited.lock().unwrap().get(&bearer).cloned() {
+            let mut response = (
+                status,
+                axum::Json(serde_json::json!({
+                    "error": { "message": "limited", "type": "free_pi_error" }
+                })),
+            )
+                .into_response();
+            if let Some(retry_after) = retry_after {
+                response
+                    .headers_mut()
+                    .insert("retry-after", retry_after.parse().unwrap());
+            }
+            return response;
+        }
+
         if state.require_ad.load(Ordering::SeqCst) && state.impressions.load(Ordering::SeqCst) == 0
         {
             return (
@@ -2568,9 +3549,13 @@ mod tests {
     }
 
     async fn spawn_proxy(fake_url: &str) -> Proxy {
+        spawn_proxy_with(fake_url, |_| {}).await
+    }
+
+    async fn spawn_proxy_with(fake_url: &str, tweak: impl FnOnce(&mut AppConfig)) -> Proxy {
         let config_dir = tempfile::tempdir().unwrap();
         let path = config_dir.path().join("config.json");
-        let config = AppConfig {
+        let mut config = AppConfig {
             base_url: fake_url.to_string(),
             api_key: "router-key".to_string(),
             token: "test-jwt".to_string(),
@@ -2578,6 +3563,8 @@ mod tests {
             auto_ad: true,
             ..Default::default()
         };
+        tweak(&mut config);
+        config.normalize();
         let snapshot = Arc::new(RwLock::new(Snapshot::initial(&config, &path)));
         let (notify, events) = async_channel::bounded(64);
         let runtime = Arc::new(Runtime::new(config, path, snapshot, notify));
@@ -2585,7 +3572,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = proxy::router(runtime.clone());
+        let app = proxy::router(runtime.clone(), Scope::Pool);
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -2798,8 +3785,9 @@ mod tests {
         let fake = Fake::new();
         let base = spawn_fake(fake.clone()).await;
         let proxy = spawn_proxy(&base).await;
-        assert!(proxy.runtime.refresh_ad_for_request().await);
-        assert!(proxy.runtime.refresh_ad_for_request().await);
+        let ctx = proxy.runtime.primary_ctx().unwrap();
+        assert!(proxy.runtime.refresh_ad_for_request(&ctx).await);
+        assert!(proxy.runtime.refresh_ad_for_request(&ctx).await);
         assert_eq!(fake.ad_requests.load(Ordering::SeqCst), 1);
         assert_eq!(fake.impressions.load(Ordering::SeqCst), 1);
     }
@@ -3433,5 +4421,884 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed.status(), 200);
+    }
+
+    // --- multi-account pool -------------------------------------------------
+
+    fn jwt(issuer: &str, sub: &str) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let payload = serde_json::json!({ "iss": issuer, "sub": sub }).to_string();
+        format!("h.{}.s", URL_SAFE_NO_PAD.encode(payload))
+    }
+
+    fn extra_account(id: &str, token: &str) -> config::AccountConfig {
+        config::AccountConfig {
+            id: id.to_string(),
+            label: id.to_string(),
+            token: token.to_string(),
+            enabled: true,
+        }
+    }
+
+    async fn post_chat(base: &str) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("router-key")
+            .json(&chat_body(false))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn seen_tokens(fake: &Fake) -> Vec<String> {
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|seen| seen.authorization.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pool_switches_account_on_429_and_stays_on_the_working_one() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+            })
+            .await
+        };
+        fake.limited.lock().unwrap().insert(
+            "test-jwt".to_string(),
+            (StatusCode::TOO_MANY_REQUESTS, Some("30".to_string())),
+        );
+
+        let response = post_chat(&proxy.base).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            seen_tokens(&fake),
+            vec!["Bearer test-jwt".to_string(), format!("Bearer {token_b}")]
+        );
+
+        // The next request goes straight to the account that works.
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(seen_tokens(&fake).len(), 3);
+        assert_eq!(seen_tokens(&fake)[2], format!("Bearer {token_b}"));
+
+        let accounts = proxy.runtime.snapshot.read().unwrap().accounts.clone();
+        let primary = accounts.iter().find(|a| a.id == "primary").unwrap();
+        assert!(matches!(primary.health, AccountHealth::Cooling(_)));
+        assert_eq!(primary.failovers, 1);
+        let extra = accounts.iter().find(|a| a.id == "b").unwrap();
+        assert_eq!(extra.health, AccountHealth::Active);
+    }
+
+    #[tokio::test]
+    async fn pool_switches_account_on_401() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+            })
+            .await
+        };
+        fake.limited
+            .lock()
+            .unwrap()
+            .insert("test-jwt".to_string(), (StatusCode::UNAUTHORIZED, None));
+
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(
+            seen_tokens(&fake).last().unwrap(),
+            &format!("Bearer {token_b}")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_extra_account_is_skipped_but_kept_in_config() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                // Primary is rate limited, b is rejected, c works.
+                config.accounts = vec![
+                    extra_account("b", &token_b),
+                    extra_account("c", &jwt(&config.base_url, "c")),
+                ];
+            })
+            .await
+        };
+        let token_c = proxy.runtime.config_snapshot().accounts[1].token.clone();
+        {
+            let mut limited = fake.limited.lock().unwrap();
+            limited.insert(
+                "test-jwt".to_string(),
+                (StatusCode::TOO_MANY_REQUESTS, None),
+            );
+            limited.insert(token_b.clone(), (StatusCode::UNAUTHORIZED, None));
+        }
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(seen_tokens(&fake).len(), 3);
+        assert_eq!(seen_tokens(&fake)[2], format!("Bearer {token_c}"));
+        assert_eq!(proxy.runtime.config_snapshot().accounts.len(), 2);
+        let accounts = proxy.runtime.snapshot.read().unwrap().accounts.clone();
+        let b = accounts.iter().find(|a| a.id == "b").unwrap();
+        assert!(matches!(b.health, AccountHealth::Rejected(_)));
+    }
+
+    #[tokio::test]
+    async fn when_every_account_rests_the_client_gets_429() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+            })
+            .await
+        };
+        {
+            let mut limited = fake.limited.lock().unwrap();
+            limited.insert(
+                "test-jwt".to_string(),
+                (StatusCode::TOO_MANY_REQUESTS, None),
+            );
+            limited.insert(token_b.clone(), (StatusCode::TOO_MANY_REQUESTS, None));
+        }
+        // Both answer 429: the last upstream answer is passed through.
+        assert_eq!(post_chat(&proxy.base).await.status(), 429);
+        assert_eq!(seen_tokens(&fake).len(), 2);
+        // Now both rest, so the router answers without calling FreePi.
+        let response = post_chat(&proxy.base).await;
+        assert_eq!(response.status(), 429);
+        let body: Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("resting")
+        );
+        assert_eq!(seen_tokens(&fake).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pinned_port_never_switches_account() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+                config.auto_switch = false;
+            })
+            .await
+        };
+        fake.limited.lock().unwrap().insert(
+            "test-jwt".to_string(),
+            (StatusCode::TOO_MANY_REQUESTS, None),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = proxy::router(proxy.runtime.clone(), Scope::Account("primary".into()));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let pinned = format!("http://{address}");
+        assert_eq!(post_chat(&pinned).await.status(), 429);
+        assert_eq!(seen_tokens(&fake), vec!["Bearer test-jwt".to_string()]);
+
+        // A port pinned to the other account keeps working at the same time.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = proxy::router(proxy.runtime.clone(), Scope::Account("b".into()));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        assert_eq!(post_chat(&format!("http://{address}")).await.status(), 200);
+        assert_eq!(
+            seen_tokens(&fake).last().unwrap(),
+            &format!("Bearer {token_b}")
+        );
+    }
+
+    #[tokio::test]
+    async fn extra_account_gets_its_own_session_and_ad() {
+        let fake = Fake::new();
+        fake.require_ad.store(true, Ordering::SeqCst);
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+            })
+            .await
+        };
+        let primary = proxy.runtime.primary_ctx().unwrap();
+        let (candidates, _) = proxy.runtime.candidates(&Scope::Account("b".into()));
+        let extra = candidates.into_iter().next().unwrap();
+        assert_ne!(
+            proxy.runtime.session_id_for(&primary),
+            proxy.runtime.session_id_for(&extra)
+        );
+        assert!(proxy.runtime.refresh_ad_for_request(&extra).await);
+        // The ad token belongs to the extra account only.
+        assert!(proxy.runtime.take_ad_token_for(&primary).is_none());
+        assert!(proxy.runtime.take_ad_token_for(&extra).is_some());
+    }
+
+    #[tokio::test]
+    async fn extra_account_from_another_server_is_never_used() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy_with(&base, |config| {
+            config.accounts = vec![extra_account("evil", &jwt("https://other.example", "x"))];
+        })
+        .await;
+        let (candidates, _) = proxy.runtime.candidates(&Scope::Pool);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "primary");
+    }
+
+    #[tokio::test]
+    async fn config_edits_reload_accounts_and_open_extra_ports() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+        let extra_port = free_port().await;
+        tokio::spawn(listener_supervisor(proxy.runtime.clone()));
+
+        let mut edited = proxy.runtime.config_snapshot();
+        edited.accounts = vec![extra_account("b", &jwt(&base, "b"))];
+        edited.listeners = vec![config::ListenerConfig {
+            port: extra_port,
+            account: Some("b".to_string()),
+        }];
+        // Write the file the way a user's editor would.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(
+            &proxy.runtime.config_path,
+            serde_json::to_vec_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+        proxy.runtime.reload_pool_config_if_changed();
+
+        assert_eq!(proxy.runtime.config_snapshot().accounts.len(), 1);
+        assert!(wait_health(extra_port).await);
+        assert_eq!(
+            post_chat(&format!("http://127.0.0.1:{extra_port}"))
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(
+            seen_tokens(&fake).last().unwrap(),
+            &format!("Bearer {}", edited.accounts[0].token)
+        );
+
+        // Removing the listener closes the port.
+        let mut edited = proxy.runtime.config_snapshot();
+        edited.listeners.clear();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(
+            &proxy.runtime.config_path,
+            serde_json::to_vec_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+        proxy.runtime.reload_pool_config_if_changed();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!wait_health(extra_port).await);
+    }
+
+    #[tokio::test]
+    async fn add_toggle_and_remove_account_commands_update_the_pool() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let proxy = spawn_proxy(&base).await;
+
+        // A token from another server is refused.
+        proxy
+            .runtime
+            .add_account("x".into(), jwt("https://other.example", "x"));
+        assert!(proxy.runtime.config_snapshot().accounts.is_empty());
+
+        let token = jwt(&base, "b");
+        proxy.runtime.add_account("Spare".into(), token.clone());
+        proxy.runtime.add_account("Again".into(), token);
+        let accounts = proxy.runtime.config_snapshot().accounts;
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].label, "Spare");
+        let id = accounts[0].id.clone();
+
+        let status = proxy.runtime.snapshot.read().unwrap().accounts.clone();
+        assert_eq!(status.len(), 2);
+        assert!(status.iter().any(|a| a.id == id && a.removable));
+
+        proxy
+            .runtime
+            .handle_command(Command::ToggleAccount(id.clone()));
+        assert!(!proxy.runtime.config_snapshot().accounts[0].enabled);
+        let (candidates, _) = proxy.runtime.candidates(&Scope::Pool);
+        assert_eq!(candidates.len(), 1);
+
+        proxy.runtime.handle_command(Command::RemoveAccount(id));
+        assert!(proxy.runtime.config_snapshot().accounts.is_empty());
+        assert_eq!(proxy.runtime.snapshot.read().unwrap().ads.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn each_account_shows_its_own_ad() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = spawn_proxy_with(&base, move |config| {
+            config.accounts = vec![extra_account("b", &token_b)];
+        })
+        .await;
+        proxy.runtime.publish_pool();
+        assert!(proxy.runtime.refresh_ad("launch").await);
+        let ads = proxy.runtime.snapshot.read().unwrap().ads.clone();
+        assert_eq!(ads.len(), 2);
+        assert!(ads.iter().all(|entry| entry.ad.current.is_some()));
+        assert_eq!(fake.impressions.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn account_path_pins_the_account_without_a_dedicated_port() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+                config.auto_switch = false;
+            })
+            .await
+        };
+        let client = reqwest::Client::new();
+        let post = |path: &str| {
+            client
+                .post(format!("{}{path}", proxy.base))
+                .bearer_auth("router-key")
+                .json(&chat_body(false))
+                .send()
+        };
+        assert_eq!(
+            post("/a/b/v1/chat/completions").await.unwrap().status(),
+            200
+        );
+        assert_eq!(
+            seen_tokens(&fake).last().unwrap(),
+            &format!("Bearer {token_b}")
+        );
+        assert_eq!(
+            post("/a/primary/v1/chat/completions")
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(seen_tokens(&fake).last().unwrap(), "Bearer test-jwt");
+
+        // With Auto switch off a pinned account never fails over; unknown accounts are refused.
+        fake.limited
+            .lock()
+            .unwrap()
+            .insert(token_b.clone(), (StatusCode::TOO_MANY_REQUESTS, None));
+        assert_eq!(
+            post("/a/b/v1/chat/completions").await.unwrap().status(),
+            429
+        );
+        assert_eq!(
+            post("/a/nobody/v1/chat/completions")
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // Anthropic style base URL: <root>/a/<id> + /v1/messages.
+        let anthropic = client
+            .post(format!("{}/a/primary/v1/messages", proxy.base))
+            .header("x-api-key", "router-key")
+            .json(&serde_json::json!({
+                "model": "particle", "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anthropic.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn make_primary_and_disable_change_who_serves_the_pool() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+            })
+            .await
+        };
+        // Default: the sign-in account first.
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(seen_tokens(&fake).last().unwrap(), "Bearer test-jwt");
+
+        // Making b primary sends the next requests to b, even though
+        // test-jwt was the one that last worked.
+        proxy
+            .runtime
+            .handle_command(Command::MakePrimary("b".into()));
+        assert_eq!(
+            proxy
+                .runtime
+                .snapshot
+                .read()
+                .unwrap()
+                .preferred_account
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(
+            seen_tokens(&fake).last().unwrap(),
+            &format!("Bearer {token_b}")
+        );
+
+        // If b rests, the pool falls back, then returns to b afterwards.
+        fake.limited.lock().unwrap().insert(
+            token_b.clone(),
+            (StatusCode::TOO_MANY_REQUESTS, Some("30".into())),
+        );
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(seen_tokens(&fake).last().unwrap(), "Bearer test-jwt");
+
+        // Disabling the sign-in account takes it out of the pool.
+        proxy
+            .runtime
+            .handle_command(Command::ToggleAccount("primary".into()));
+        let status = proxy.runtime.snapshot.read().unwrap().accounts.clone();
+        let primary = status.iter().find(|a| a.id == "primary").unwrap();
+        assert_eq!(primary.health, AccountHealth::Disabled);
+        assert!(!primary.enabled);
+        let (candidates, _) = proxy.runtime.candidates(&Scope::Pool);
+        assert!(candidates.iter().all(|c| c.id != "primary"));
+        proxy
+            .runtime
+            .handle_command(Command::ToggleAccount("primary".into()));
+        assert!(proxy.runtime.config_snapshot().primary_enabled);
+    }
+
+    #[tokio::test]
+    async fn disabling_an_account_hides_its_ad() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = spawn_proxy_with(&base, move |config| {
+            config.accounts = vec![extra_account("b", &token_b)];
+        })
+        .await;
+        proxy.runtime.publish_pool();
+        assert!(proxy.runtime.refresh_ad("launch").await);
+        assert_eq!(proxy.runtime.snapshot.read().unwrap().ads.len(), 2);
+
+        proxy
+            .runtime
+            .handle_command(Command::ToggleAccount("b".into()));
+        let ads = proxy.runtime.snapshot.read().unwrap().ads.clone();
+        assert_eq!(ads.len(), 1);
+        assert_eq!(ads[0].id, "primary");
+        // No new impression is reported for the disabled account.
+        let before = fake.impressions.load(Ordering::SeqCst);
+        assert!(proxy.runtime.refresh_ad("turn_end").await);
+        assert_eq!(fake.impressions.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[test]
+    fn models_sort_unlimited_then_free_then_premium() {
+        let model = |id: &str, access: Option<&str>, unavailable: bool| ModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            access: access.map(str::to_string),
+            free: false,
+            unavailable,
+            tier: None,
+        };
+        let mut models = [
+            model("gone", Some("free_unlimited"), true),
+            model("pro", Some("premium_only"), false),
+            model("daily-a", Some("free"), false),
+            model("unlimited-a", Some("free_unlimited"), false),
+            model("other", None, false),
+            model("daily-b", Some("free"), false),
+            model("unlimited-b", Some("free_unlimited"), false),
+        ];
+        models.sort_by_key(ModelInfo::access_rank);
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "unlimited-a",
+                "unlimited-b",
+                "daily-a",
+                "daily-b",
+                "pro",
+                "other",
+                "gone"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_switch_off_returns_the_error_and_adding_an_account_turns_it_on() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+                config.auto_switch = false;
+            })
+            .await
+        };
+        fake.limited.lock().unwrap().insert(
+            "test-jwt".to_string(),
+            (StatusCode::TOO_MANY_REQUESTS, None),
+        );
+        assert_eq!(post_chat(&proxy.base).await.status(), 429);
+        assert_eq!(seen_tokens(&fake).len(), 1);
+
+        proxy.runtime.handle_command(Command::ToggleAutoSwitch);
+        assert!(proxy.runtime.snapshot.read().unwrap().auto_switch);
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(
+            seen_tokens(&fake).last().unwrap(),
+            &format!("Bearer {token_b}")
+        );
+
+        // Turned off by hand, then a new account arrives: back on.
+        proxy.runtime.handle_command(Command::ToggleAutoSwitch);
+        assert!(!proxy.runtime.auto_switch());
+        proxy.runtime.add_account(String::new(), jwt(&base, "c"));
+        assert!(proxy.runtime.auto_switch());
+    }
+
+    #[tokio::test]
+    async fn asking_for_one_account_falls_back_to_the_others_with_auto_switch() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let token_b = jwt(&base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(&base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+            })
+            .await
+        };
+        fake.limited.lock().unwrap().insert(
+            token_b.clone(),
+            (StatusCode::TOO_MANY_REQUESTS, Some("30".into())),
+        );
+        let client = reqwest::Client::new();
+        let call = |path: &str| {
+            client
+                .post(format!("{}{path}", proxy.base))
+                .bearer_auth("router-key")
+                .json(&chat_body(false))
+                .send()
+        };
+        // /a/b is limited, so the request is served by the sign-in account.
+        assert_eq!(
+            call("/a/b/v1/chat/completions").await.unwrap().status(),
+            200
+        );
+        assert_eq!(
+            seen_tokens(&fake),
+            vec![format!("Bearer {token_b}"), "Bearer test-jwt".to_string()]
+        );
+        // While b rests it is skipped instead of asked again.
+        assert_eq!(
+            call("/a/b/v1/chat/completions").await.unwrap().status(),
+            200
+        );
+        assert_eq!(seen_tokens(&fake).len(), 3);
+        // Unknown accounts are still refused, not served by someone else.
+        assert_eq!(
+            call("/a/nobody/v1/chat/completions")
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+
+    async fn two_account_proxy(base: &str) -> (Proxy, String) {
+        let token_b = jwt(base, "b");
+        let proxy = {
+            let token_b = token_b.clone();
+            spawn_proxy_with(base, move |config| {
+                config.accounts = vec![extra_account("b", &token_b)];
+            })
+            .await
+        };
+        (proxy, token_b)
+    }
+
+    #[tokio::test]
+    async fn mixed_429_and_401_is_reported_as_retryable() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, token_b) = two_account_proxy(&base).await;
+        {
+            let mut limited = fake.limited.lock().unwrap();
+            limited.insert(
+                "test-jwt".to_string(),
+                (StatusCode::TOO_MANY_REQUESTS, Some("45".into())),
+            );
+            limited.insert(token_b.clone(), (StatusCode::UNAUTHORIZED, None));
+        }
+        // Primary answers 429, then b answers 401: the client still gets the 429.
+        let response = post_chat(&proxy.base).await;
+        assert_eq!(response.status(), 429);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "45");
+        assert_eq!(seen_tokens(&fake).len(), 2);
+
+        // Both rest now. FreePi is not called again, and it is not "sign in again".
+        let again = post_chat(&proxy.base).await;
+        assert_eq!(again.status(), 429);
+        assert_eq!(seen_tokens(&fake).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_401s_end_as_a_sign_in_again_error() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, token_b) = two_account_proxy(&base).await;
+        {
+            let mut limited = fake.limited.lock().unwrap();
+            limited.insert("test-jwt".to_string(), (StatusCode::UNAUTHORIZED, None));
+            limited.insert(token_b.clone(), (StatusCode::UNAUTHORIZED, None));
+        }
+        assert_eq!(post_chat(&proxy.base).await.status(), 401);
+        assert_eq!(seen_tokens(&fake).len(), 2);
+        let again = post_chat(&proxy.base).await;
+        assert_eq!(again.status(), 401);
+        let body: Value = again.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Sign in again")
+        );
+        assert_eq!(seen_tokens(&fake).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_429s_puts_the_account_to_rest_once() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, _token_b) = two_account_proxy(&base).await;
+        fake.limited.lock().unwrap().insert(
+            "test-jwt".to_string(),
+            (StatusCode::TOO_MANY_REQUESTS, Some("30".into())),
+        );
+        let calls = (0..6).map(|_| post_chat(&proxy.base));
+        let responses = futures_util::future::join_all(calls).await;
+        assert!(responses.iter().all(|r| r.status() == 200));
+        let accounts = proxy.runtime.snapshot.read().unwrap().accounts.clone();
+        let primary = accounts.iter().find(|a| a.id == "primary").unwrap();
+        assert_eq!(primary.failovers, 1);
+    }
+
+    #[tokio::test]
+    async fn a_switched_off_account_cannot_be_called_directly() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, _token_b) = two_account_proxy(&base).await;
+        proxy
+            .runtime
+            .handle_command(Command::ToggleAccount("b".into()));
+        let response = reqwest::Client::new()
+            .post(format!("{}/a/b/v1/chat/completions", proxy.base))
+            .bearer_auth("router-key")
+            .json(&chat_body(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        assert!(seen_tokens(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn hand_edited_switches_in_the_config_file_are_picked_up() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, _token_b) = two_account_proxy(&base).await;
+        let mut edited = proxy.runtime.config_snapshot();
+        edited.auto_switch = false;
+        edited.primary_enabled = false;
+        edited.preferred_account = Some("b".into());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(
+            &proxy.runtime.config_path,
+            serde_json::to_vec_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+        proxy.runtime.reload_pool_config_if_changed();
+        let now = proxy.runtime.config_snapshot();
+        assert!(!now.auto_switch);
+        assert!(!now.primary_enabled);
+        assert_eq!(now.preferred_account.as_deref(), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_account_gets_no_ad_requests() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, token_b) = two_account_proxy(&base).await;
+        fake.limited
+            .lock()
+            .unwrap()
+            .insert(token_b, (StatusCode::UNAUTHORIZED, None));
+        assert_eq!(post_chat(&proxy.base).await.status(), 200); // primary first: ok
+        proxy.runtime.pool.start_cooldown(
+            "b",
+            Duration::from_secs(60),
+            CooldownKind::Rejected,
+            "HTTP 401",
+        );
+        let before = fake.ad_requests.load(Ordering::SeqCst);
+        assert!(proxy.runtime.refresh_ad("turn_end").await);
+        assert_eq!(fake.ad_requests.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_every_account_refuses_does_not_bench_the_pool() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, token_b) = two_account_proxy(&base).await;
+        {
+            let mut limited = fake.limited.lock().unwrap();
+            limited.insert(
+                "test-jwt".to_string(),
+                (StatusCode::TOO_MANY_REQUESTS, None),
+            );
+            limited.insert(token_b.clone(), (StatusCode::TOO_MANY_REQUESTS, None));
+        }
+        assert_eq!(post_chat(&proxy.base).await.status(), 429);
+        // No Retry-After from anyone: only a short probe rest, not 60 s.
+        let left = |id: &str| proxy.runtime.pool.cooldown_left(id).map(|(left, _)| left);
+        assert!(left("primary").unwrap() <= Duration::from_secs(config::PROBE_COOLDOWN_SECS));
+        assert!(left("b").unwrap() <= Duration::from_secs(config::PROBE_COOLDOWN_SECS));
+
+        // The next request, with the limits gone, is served normally after the probe.
+        fake.limited.lock().unwrap().clear();
+        proxy.runtime.pool.clear_cooldown("primary");
+        proxy.runtime.pool.clear_cooldown("b");
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_retry_after_is_honoured_even_when_all_accounts_fail() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, token_b) = two_account_proxy(&base).await;
+        {
+            let mut limited = fake.limited.lock().unwrap();
+            limited.insert(
+                "test-jwt".to_string(),
+                (StatusCode::TOO_MANY_REQUESTS, Some("90".into())),
+            );
+            limited.insert(token_b.clone(), (StatusCode::TOO_MANY_REQUESTS, None));
+        }
+        assert_eq!(post_chat(&proxy.base).await.status(), 429);
+        let left = |id: &str| proxy.runtime.pool.cooldown_left(id).map(|(left, _)| left);
+        assert!(left("primary").unwrap() > Duration::from_secs(60));
+        assert!(left("b").unwrap() <= Duration::from_secs(config::PROBE_COOLDOWN_SECS));
+    }
+
+    #[tokio::test]
+    async fn an_account_that_lost_to_another_rests_the_full_time() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, _token_b) = two_account_proxy(&base).await;
+        fake.limited.lock().unwrap().insert(
+            "test-jwt".to_string(),
+            (StatusCode::TOO_MANY_REQUESTS, None),
+        );
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        let (left, _) = proxy.runtime.pool.cooldown_left("primary").unwrap();
+        assert!(left > Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn the_current_account_is_shown_and_can_be_switched_by_hand() {
+        let fake = Fake::new();
+        let base = spawn_fake(fake.clone()).await;
+        let (proxy, token_b) = two_account_proxy(&base).await;
+        proxy.runtime.publish_pool();
+        let current = |proxy: &Proxy| {
+            proxy
+                .runtime
+                .snapshot
+                .read()
+                .unwrap()
+                .accounts
+                .iter()
+                .filter(|a| a.health == AccountHealth::Active)
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>()
+        };
+        // Before any request, the account the next one would use is already marked.
+        assert_eq!(current(&proxy), vec!["primary".to_string()]);
+
+        // Failover moves the mark; "Use now" moves it back by hand.
+        fake.limited.lock().unwrap().insert(
+            "test-jwt".to_string(),
+            (StatusCode::TOO_MANY_REQUESTS, Some("1".into())),
+        );
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(current(&proxy), vec!["b".to_string()]);
+        fake.limited.lock().unwrap().clear();
+        proxy.runtime.pool.clear_cooldown("primary");
+        proxy
+            .runtime
+            .handle_command(Command::UseAccount("primary".into()));
+        assert_eq!(current(&proxy), vec!["primary".to_string()]);
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(seen_tokens(&fake).last().unwrap(), "Bearer test-jwt");
+
+        // With a fixed primary, a manual switch moves the primary too.
+        proxy
+            .runtime
+            .handle_command(Command::MakePrimary("primary".into()));
+        proxy
+            .runtime
+            .handle_command(Command::UseAccount("b".into()));
+        assert_eq!(
+            proxy.runtime.config_snapshot().preferred_account.as_deref(),
+            Some("b")
+        );
+        assert_eq!(post_chat(&proxy.base).await.status(), 200);
+        assert_eq!(
+            seen_tokens(&fake).last().unwrap(),
+            &format!("Bearer {token_b}")
+        );
     }
 }

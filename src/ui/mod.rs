@@ -7,23 +7,24 @@
 use crate::{
     auth::{TokenSource, safe_browser_url},
     backend::{
-        AccountInfo, Backend, Command, LogEntry, LogLevel, LoginMethod, LoginState, ModelInfo,
-        ServerStatus, Snapshot, format_interval,
+        AccountAd, AccountInfo, Backend, Command, LogEntry, LogLevel, LoginMethod, LoginState,
+        ModelInfo, ServerStatus, Snapshot, format_interval,
     },
+    client_setup::Target,
     config,
+    pool::AccountHealth,
     text_input::TextInput,
 };
 use chrono::Local;
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ObjectFit, ParentElement, Render,
-    Rgba, SharedString, Stateful, StyledImage, Subscription, Svg, Task, Window, div, img, px, rgb,
-    svg,
+    ClipboardItem, Context, Div, ElementId, Entity, FontWeight, IntoElement, ObjectFit,
+    ParentElement, Render, Rgba, SharedString, Stateful, StyledImage, Subscription, Svg, Task,
+    Window, div, img, px, rgb, svg,
 };
 use std::{sync::Arc, time::Duration};
 
 mod clients;
-mod marquee;
 
 // ---------------------------------------------------------------------------
 // Theme (Atom One Dark family)
@@ -65,6 +66,94 @@ fn color(value: u32) -> Rgba {
     rgb(value)
 }
 
+/// What the Home and Clients tabs are showing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AccountView {
+    /// Every account behind the main port, with failover.
+    Pool,
+    /// One account, reached through its own `/a/<id>` URL.
+    Account(String),
+    /// Clients tab only: the pool plus one provider per account.
+    Separate,
+}
+
+fn chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    tone: u32,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(13.))
+        .border_1()
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .when(active, |this| {
+            this.bg(color(C_CONTROL))
+                .border_color(color(C_ACCENT))
+                .text_color(color(C_TEXT))
+        })
+        .when(!active, |this| {
+            this.bg(color(C_CARD))
+                .border_color(color(C_BORDER_SUBTLE))
+                .text_color(color(tone))
+                .hover(|style| style.bg(color(C_CONTROL)))
+        })
+        .child(label.into())
+}
+
+/// Plan and credit rows of one account.
+fn account_info_rows(account: &AccountInfo, source_label: &str) -> Vec<Div> {
+    let mut rows = Vec::new();
+    let tier = if account.guest {
+        "Guest".to_string()
+    } else if account.tier.is_empty() {
+        "FreePi".to_string()
+    } else {
+        capitalize(&account.tier)
+    };
+    let allowance = match (account.remaining_credits, account.allowance_credits) {
+        (Some(left), Some(total)) => format!("{left} of {total} credits left today"),
+        (Some(left), None) => format!("{left} credits left today"),
+        (None, _) if account.cap_usd > 0.0 => {
+            format!("of {} today", money(account.cap_usd))
+        }
+        (None, _) => "Daily free allowance".to_string(),
+    };
+    rows.push(
+        row(
+            handle_text(account),
+            Some(format!("{tier} · {}", source_label)),
+        )
+        .when(account.guest, |this| {
+            this.child(pill("Guest trial", C_WARN))
+        }),
+    );
+    rows.push(
+        row(
+            format!("{} free left", money(account.remaining_usd)),
+            Some(allowance),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.5))
+                .text_color(color(C_MUTED))
+                .child(format!("{} credits", money(account.credit_usd))),
+        ),
+    );
+    if let Some(text) = &account.notice {
+        rows.push(notice(text.clone(), C_WARN));
+    }
+    rows
+}
+
 fn hex_color(raw: &str) -> Option<Rgba> {
     let raw = raw.trim().trim_start_matches('#');
     if raw.len() != 6 {
@@ -93,12 +182,16 @@ fn icon(name: &str, size: f32, tone: u32) -> Svg {
         .text_color(color(tone))
 }
 
-fn button(id: &'static str, label: impl Into<SharedString>, kind: ButtonKind) -> Stateful<Div> {
+fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+) -> Stateful<Div> {
     button_with_icon(id, None, label, kind)
 }
 
 fn button_with_icon(
-    id: &'static str,
+    id: impl Into<ElementId>,
     icon_name: Option<&str>,
     label: impl Into<SharedString>,
     kind: ButtonKind,
@@ -150,7 +243,7 @@ fn icon_button(id: &'static str, icon_name: &str, kind: ButtonKind) -> Stateful<
         .child(icon(icon_name, 12., foreground))
 }
 
-fn switch(id: &'static str, on: bool) -> Stateful<Div> {
+fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -477,13 +570,11 @@ pub struct RouterView {
     base_url_input: Entity<TextInput>,
     webhook_input: Entity<TextInput>,
     model_search: Entity<TextInput>,
+    account_token_input: Entity<TextInput>,
+    view: AccountView,
     _events: Task<()>,
     _clock: Task<()>,
-    _marquee: Task<()>,
     _visibility: Option<Subscription>,
-    marquee_paused: bool,
-    marquee_offset_px: f32,
-    last_marquee_ad_token: Option<String>,
 }
 
 impl RouterView {
@@ -499,15 +590,6 @@ impl RouterView {
                 let snapshot = events_backend.snapshot();
                 if this
                     .update(cx, |this, cx| {
-                        let next_token = snapshot
-                            .ad
-                            .current
-                            .as_ref()
-                            .map(|ad| ad.click_token.clone());
-                        if next_token != this.last_marquee_ad_token {
-                            this.last_marquee_ad_token = next_token;
-                            this.marquee_offset_px = 0.0;
-                        }
                         this.snapshot = snapshot;
                         cx.notify();
                     })
@@ -528,24 +610,6 @@ impl RouterView {
                 }
             }
         });
-        let marquee = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        if !this.marquee_paused {
-                            this.marquee_offset_px += 1.2;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
         let port_input = cx.new(|cx| TextInput::new(cx, snapshot.port.to_string(), "8787"));
         let base_url_input =
             cx.new(|cx| TextInput::new(cx, snapshot.base_url.clone(), "https://api.freepi.ai"));
@@ -557,13 +621,9 @@ impl RouterView {
             )
         });
         let model_search = cx.new(|cx| TextInput::new(cx, "", "Search models"));
+        let account_token_input = cx.new(|cx| TextInput::new(cx, "", "Paste FreePi token"));
         // The model picker filters as you type, so repaint on every edit.
         cx.observe(&model_search, |_, _, cx| cx.notify()).detach();
-        let last_marquee_ad_token = snapshot
-            .ad
-            .current
-            .as_ref()
-            .map(|ad| ad.click_token.clone());
         Self {
             backend,
             snapshot,
@@ -575,13 +635,11 @@ impl RouterView {
             base_url_input,
             webhook_input,
             model_search,
+            account_token_input,
+            view: AccountView::Pool,
             _events: events,
             _clock: clock,
-            _marquee: marquee,
             _visibility: None,
-            marquee_paused: false,
-            marquee_offset_px: 0.0,
-            last_marquee_ad_token,
         }
     }
 
@@ -754,14 +812,8 @@ impl RouterView {
     }
 
     /// Single-line sponsor ticker pinned under every tab. This is the ad impression surface.
-    fn render_sponsor(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let signed_in = snap.token_source.is_signed_in();
-        let ad = snap.ad.current.as_ref();
-        let accent = ad
-            .and_then(|ad| hex_color(&ad.creative.accent))
-            .unwrap_or_else(|| color(C_ACCENT));
-
-        let ticker_text = match ad {
+    fn sponsor_text(entry: &AccountAd, signed_in: bool) -> String {
+        match entry.ad.current.as_ref() {
             Some(ad) => {
                 let brand = ad
                     .creative
@@ -786,107 +838,172 @@ impl RouterView {
             None if !signed_in => {
                 "Sign in to show FreePi ads  ·  Ads keep the router free.".to_string()
             }
-            None if snap.ad.refreshing => "Fetching a sponsor…".to_string(),
+            None if entry.ad.refreshing => "Fetching a sponsor…".to_string(),
             None => format!(
                 "No sponsor right now  ·  {}",
-                snap.ad
+                entry
+                    .ad
                     .last_error
                     .as_deref()
                     .map(collapse_whitespace)
                     .unwrap_or_else(|| "Keep this window visible so impressions count.".to_string())
             ),
-        };
+        }
+    }
 
-        let mut ticker = div()
-            .id("sponsor-ticker")
+    /// One account's sponsor: label row on top, scrolling text below.
+    fn sponsor_card(
+        &self,
+        entry: &AccountAd,
+        multi: bool,
+        signed_in: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ad = entry.ad.current.as_ref();
+        let accent = ad
+            .and_then(|ad| hex_color(&ad.creative.accent))
+            .unwrap_or_else(|| color(C_ACCENT));
+        let text = Self::sponsor_text(entry, signed_in);
+
+        let ticker = div()
+            .w_full()
+            .min_w(px(0.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(color(if ad.is_some() { C_TEXT } else { C_MUTED }))
+            .line_clamp(5)
+            .child(text);
+
+        let mut card = div()
+            .id(SharedString::from(format!("sponsor-{}", entry.id)))
             .flex()
+            .flex_col()
             .flex_1()
             .min_w(px(0.))
-            .items_center()
-            .overflow_hidden();
-        if let Some(url) = ad.and_then(|ad| ad.click_url()).map(str::to_string) {
-            ticker = ticker
-                .cursor_pointer()
-                .on_click(cx.listener(move |_this, _, _, cx| open_url(cx, &url)));
-        } else if !signed_in {
-            ticker = ticker
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Home, cx)));
-        }
-        ticker = ticker.child(marquee::MarqueeText::new(
-            ticker_text,
-            color(if ad.is_some() { C_TEXT } else { C_MUTED }),
-            self.marquee_offset_px,
-        ));
-
-        let pause_button = icon_button(
-            "sponsor-marquee-toggle",
-            if self.marquee_paused { "play" } else { "pause" },
-            ButtonKind::Secondary,
-        )
-        .aria_label(if self.marquee_paused {
-            "Resume marquee"
-        } else {
-            "Pause marquee"
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.marquee_paused = !this.marquee_paused;
-            cx.notify();
-        }));
-
-        let refresh_button = icon_button("sponsor-refresh", "refresh", ButtonKind::Secondary)
-            .aria_label("Refresh ad")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.send(Command::RefreshAd, Some("Refreshing ad…"), cx);
-            }));
-
-        div()
-            .flex_none()
-            .px(px(10.))
+            .gap(px(4.))
+            .px(px(8.))
             .py(px(6.))
-            .border_t_1()
-            .border_color(color(C_BORDER))
+            .rounded(px(7.))
+            .bg(color(C_CARD))
+            .border_1()
+            .border_color(color(C_BORDER_SUBTLE))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .h(px(30.))
-                    .px(px(8.))
-                    .rounded(px(7.))
-                    .bg(color(C_CARD))
-                    .border_1()
-                    .border_color(color(C_BORDER_SUBTLE))
+                    .gap_1()
                     .child(
                         div()
                             .flex_none()
                             .w(px(3.))
-                            .h(px(14.))
+                            .h(px(12.))
                             .rounded_full()
                             .bg(accent),
                     )
-                    .when_some(snap.ad.icon.clone(), |this, icon| {
+                    .when_some(entry.ad.icon.clone(), |this, icon| {
                         this.child(
                             img(icon)
                                 .flex_none()
-                                .size(px(16.))
+                                .size(px(14.))
                                 .rounded(px(3.))
                                 .object_fit(ObjectFit::Cover)
                                 .with_fallback(|| div().into_any_element()),
                         )
                     })
                     .child(pill("Sponsored", C_ACCENT))
-                    .child(ticker)
+                    .when(multi, |this| {
+                        this.child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(color(C_MUTED))
+                                .child(entry.label.clone()),
+                        )
+                    }),
+            )
+            .child(ticker);
+        if let Some(url) = ad.and_then(|ad| ad.click_url()).map(str::to_string) {
+            card = card
+                .cursor_pointer()
+                .on_click(cx.listener(move |_this, _, _, cx| open_url(cx, &url)));
+        } else if !signed_in {
+            card = card
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Home, cx)));
+        }
+        card
+    }
+
+    /// Sponsor panel on the right: one card per account, stacked.
+    fn render_sponsor(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let signed_in = snap.token_source.is_signed_in() || !snap.accounts.is_empty();
+        let mut entries = snap.ads.clone();
+        if entries.is_empty() && !snap.accounts.is_empty() {
+            // Every account is switched off: nothing to sponsor.
+        } else if entries.is_empty() {
+            entries.push(AccountAd {
+                id: "none".into(),
+                label: String::new(),
+                ad: snap.ad.clone(),
+            });
+        }
+        let multi = entries.len() > 1;
+
+        let refresh_button = icon_button("sponsor-refresh", "refresh", ButtonKind::Secondary)
+            .aria_label("Refresh ads")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send(Command::RefreshAd, Some("Refreshing ads…"), cx);
+            }));
+
+        let mut cards = div()
+            .id("sponsor-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap(px(8.))
+            .overflow_y_scroll();
+        if entries.is_empty() {
+            cards = cards.child(caption(
+                "Every account is switched off, so no sponsors are shown.",
+            ));
+        }
+        for entry in &entries {
+            cards = cards.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .child(self.sponsor_card(entry, multi, signed_in, cx)),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(250.))
+            .h_full()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(10.))
+            .border_l_1()
+            .border_color(color(C_BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .child(pause_button)
-                            .child(refresh_button),
-                    ),
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(C_DIM))
+                            .child("Sponsors"),
+                    )
+                    .child(refresh_button),
             )
+            .child(cards)
     }
 
     // -----------------------------------------------------------------------
@@ -1120,6 +1237,93 @@ impl RouterView {
             )
     }
 
+    /// The selected view, falling back to the pool when its account is gone.
+    pub(crate) fn current_view(&self, snap: &Snapshot, allow_separate: bool) -> AccountView {
+        match &self.view {
+            AccountView::Account(id) if snap.accounts.iter().any(|a| &a.id == id) => {
+                self.view.clone()
+            }
+            AccountView::Separate if allow_separate && snap.accounts.len() > 1 => {
+                AccountView::Separate
+            }
+            _ => AccountView::Pool,
+        }
+    }
+
+    /// Endpoints the selected view stands for.
+    pub(crate) fn targets(&self, snap: &Snapshot, allow_separate: bool) -> Vec<Target> {
+        let account = |id: &str| {
+            snap.accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| Target::account(&a.id, &a.label))
+        };
+        match self.current_view(snap, allow_separate) {
+            AccountView::Pool => vec![Target::pool()],
+            AccountView::Account(id) => account(&id).into_iter().collect(),
+            AccountView::Separate => std::iter::once(Target::pool())
+                .chain(snap.accounts.iter().filter_map(|a| account(&a.id)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn render_view_picker(
+        &self,
+        snap: &Snapshot,
+        allow_separate: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let current = self.current_view(snap, allow_separate);
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(6.));
+        chips = chips.child(
+            chip(
+                "view-pool",
+                format!("All accounts · {}", snap.accounts.len().max(1)),
+                current == AccountView::Pool,
+                C_MUTED,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view = AccountView::Pool;
+                cx.notify();
+            })),
+        );
+        for account in &snap.accounts {
+            let id = account.id.clone();
+            let tone = match account.health {
+                AccountHealth::Cooling(_) => C_WARN,
+                AccountHealth::Rejected(_) => C_DANGER,
+                _ => C_MUTED,
+            };
+            chips = chips.child(
+                chip(
+                    SharedString::from(format!("view-{}", account.id)),
+                    account.label.clone(),
+                    current == AccountView::Account(account.id.clone()),
+                    tone,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view = AccountView::Account(id.clone());
+                    cx.notify();
+                })),
+            );
+        }
+        if allow_separate && snap.accounts.len() > 1 {
+            chips = chips.child(
+                chip(
+                    "view-separate",
+                    "One provider per account",
+                    current == AccountView::Separate,
+                    C_MUTED,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view = AccountView::Separate;
+                    cx.notify();
+                })),
+            );
+        }
+        chips
+    }
+
     fn render_account(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
         if let Some(login) = &snap.login {
             return self.login_group(login, cx);
@@ -1142,46 +1346,7 @@ impl RouterView {
 
         let mut rows = Vec::new();
         if let Some(account) = &snap.account {
-            let tier = if account.guest {
-                "Guest".to_string()
-            } else if account.tier.is_empty() {
-                "FreePi".to_string()
-            } else {
-                capitalize(&account.tier)
-            };
-            let allowance = match (account.remaining_credits, account.allowance_credits) {
-                (Some(left), Some(total)) => format!("{left} of {total} credits left today"),
-                (Some(left), None) => format!("{left} credits left today"),
-                (None, _) if account.cap_usd > 0.0 => {
-                    format!("of {} today", money(account.cap_usd))
-                }
-                (None, _) => "Daily free allowance".to_string(),
-            };
-            rows.push(
-                row(
-                    handle_text(account),
-                    Some(format!("{tier} · {}", source.label())),
-                )
-                .when(account.guest, |this| {
-                    this.child(pill("Guest trial", C_WARN))
-                }),
-            );
-            rows.push(
-                row(
-                    format!("{} free left", money(account.remaining_usd)),
-                    Some(allowance),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.5))
-                        .text_color(color(C_MUTED))
-                        .child(format!("{} credits", money(account.credit_usd))),
-                ),
-            );
-            if let Some(text) = &account.notice {
-                rows.push(notice(text.clone(), C_WARN));
-            }
+            rows.extend(account_info_rows(account, source.label()));
         } else if snap.account_error.is_none() {
             rows.push(row("Loading account…", Some(source.label().to_string())));
         }
@@ -1213,8 +1378,15 @@ impl RouterView {
         ))
     }
 
-    fn render_connect(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let base = format!("http://127.0.0.1:{}", snap.port);
+    fn render_connect(
+        &self,
+        snap: &Snapshot,
+        path: &str,
+        title: &str,
+        show_key: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let base = format!("http://127.0.0.1:{}{path}", snap.port);
         let openai_base = format!("{base}/v1");
         let key = snap.api_key.clone();
 
@@ -1238,12 +1410,14 @@ impl RouterView {
                 cx,
             )),
         );
-        rows.push(value_row("API key", &key).child(self.copy_button(
-            "copy-api-key",
-            key.clone(),
-            "API key",
-            cx,
-        )));
+        if show_key {
+            rows.push(value_row("API key", &key).child(self.copy_button(
+                "copy-api-key",
+                key.clone(),
+                "API key",
+                cx,
+            )));
+        }
         rows.push(
             row(
                 "Client setup",
@@ -1272,7 +1446,7 @@ impl RouterView {
 
         let stats = &snap.stats;
         group(
-            "Connect",
+            title,
             Some(format!(
                 "{} requests · {} errors",
                 stats.total, stats.errors
@@ -1282,6 +1456,257 @@ impl RouterView {
         .child(caption(
             "Clients use this local key; your FreePi sign-in never leaves the app.",
         ))
+    }
+
+    fn render_home_body(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
+        // Nobody signed in yet, or a sign-in is running: the sign-in flow.
+        if snap.accounts.is_empty() || snap.login.is_some() && snap.accounts.len() < 2 {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(self.render_account(snap, cx))
+                .child(self.render_connect(snap, "", "Connect", true, cx));
+        }
+        let view = self.current_view(snap, false);
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(self.render_view_picker(snap, false, cx));
+        if let Some(login) = &snap.login {
+            page = page.child(self.login_group(login, cx));
+        }
+        match view {
+            AccountView::Account(id) => {
+                let label = snap
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.label.clone())
+                    .unwrap_or_default();
+                page =
+                    page.child(self.render_one_account(snap, &id, cx))
+                        .child(self.render_connect(
+                            snap,
+                            &format!("/a/{id}"),
+                            &format!("Connect · {label}"),
+                            false,
+                            cx,
+                        ));
+            }
+            _ => {
+                page = page
+                    .child(self.render_all_accounts(snap, cx))
+                    .child(self.render_connect(snap, "", "Connect · all accounts", false, cx))
+                    .child(caption(
+                        "This URL uses every account: it keeps the one that last worked and moves to the next on 429 or 401. Pick an account above for a URL that only ever uses that account.",
+                    ));
+            }
+        }
+        let key = snap.api_key.clone();
+        page.child(
+            group(
+                "API key",
+                Some("same for every account".to_string()),
+                vec![value_row("Local API key", &key).child(self.copy_button(
+                    "copy-api-key",
+                    key.clone(),
+                    "API key",
+                    cx,
+                ))],
+            )
+            .child(caption(
+                "One key for the whole router. The URL decides which account is used.",
+            )),
+        )
+    }
+
+    fn health_pill(health: &AccountHealth) -> Div {
+        match health {
+            AccountHealth::Disabled => pill("Disabled", C_DIM),
+            AccountHealth::Active => pill("In use", C_GREEN),
+            AccountHealth::Ready => pill("Ready", C_MUTED),
+            AccountHealth::Cooling(left) => pill(
+                format!("Resting {}", format_interval(left.as_secs().max(1))),
+                C_WARN,
+            ),
+            AccountHealth::Rejected(left) if left.is_zero() => pill("Unusable", C_DANGER),
+            AccountHealth::Rejected(left) => pill(
+                format!("Rejected {}", format_interval(left.as_secs().max(1))),
+                C_DANGER,
+            ),
+        }
+    }
+
+    fn info_for<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a AccountInfo> {
+        snap.infos
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, info)| info)
+    }
+
+    fn auto_switch_row(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
+        row(
+            "Auto switch",
+            Some("On a 429 or 401, retry the request on the next account.".to_string()),
+        )
+        .child(
+            switch("auto-switch", snap.auto_switch).on_click(cx.listener(|this, _, _, cx| {
+                this.send(Command::ToggleAutoSwitch, None, cx);
+            })),
+        )
+    }
+
+    /// Overview of the whole pool: one row per account, click to open it.
+    fn render_all_accounts(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let mut rows: Vec<Div> = Vec::new();
+        for account in &snap.accounts {
+            let credits = match Self::info_for(snap, &account.id) {
+                Some(info) => format!("{} free left", money(info.remaining_usd)),
+                None => "Loading…".to_string(),
+            };
+            let open_id = account.id.clone();
+            let toggle_id = account.id.clone();
+            let primary_id = account.id.clone();
+            let use_id = account.id.clone();
+            let is_primary = snap.preferred_account.as_deref() == Some(account.id.as_str());
+            let info = row(
+                account.label.clone(),
+                Some(format!(
+                    "{credits} · {} request(s) · {} switch(es) away",
+                    account.requests, account.failovers
+                )),
+            );
+            let open = div()
+                .id(SharedString::from(format!("open-{}", account.id)))
+                .flex_1()
+                .min_w(px(0.))
+                .cursor_pointer()
+                .hover(|style| style.bg(color(C_CONTROL)))
+                .child(info)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view = AccountView::Account(open_id.clone());
+                    cx.notify();
+                }));
+            let mut actions = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .pr(px(10.))
+                .child(Self::health_pill(&account.health));
+            if account.health == AccountHealth::Ready {
+                actions = actions.child(
+                    button(
+                        SharedString::from(format!("use-now-{}", account.id)),
+                        "Use now",
+                        ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(
+                            Command::UseAccount(use_id.clone()),
+                            Some("Switched account"),
+                            cx,
+                        );
+                    })),
+                );
+            }
+            if is_primary {
+                actions = actions.child(pill("Primary", C_ACCENT));
+            } else if account.enabled {
+                actions = actions.child(
+                    button(
+                        SharedString::from(format!("make-primary-{}", account.id)),
+                        "Make primary",
+                        ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(
+                            Command::MakePrimary(primary_id.clone()),
+                            Some("Primary account changed"),
+                            cx,
+                        );
+                    })),
+                );
+            }
+            actions = actions.child(
+                switch(
+                    SharedString::from(format!("quick-toggle-{}", account.id)),
+                    account.enabled,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(Command::ToggleAccount(toggle_id.clone()), None, cx);
+                })),
+            );
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .child(open)
+                    .child(actions),
+            );
+        }
+        rows.push(self.auto_switch_row(snap, cx));
+        group(
+            "Accounts",
+            Some(format!("{} in the pool", snap.accounts.len())),
+            rows,
+        )
+    }
+
+    /// One account: plan, credits, state and the actions that apply to it.
+    fn render_one_account(&self, snap: &Snapshot, id: &str, cx: &mut Context<Self>) -> Div {
+        if id == config::PRIMARY_ACCOUNT_ID {
+            return self.render_account(snap, cx);
+        }
+        let Some(status) = snap.accounts.iter().find(|a| a.id == id) else {
+            return div();
+        };
+        let mut rows: Vec<Div> = Vec::new();
+        match Self::info_for(snap, id) {
+            Some(info) => rows.extend(account_info_rows(info, "Extra account")),
+            None => rows.push(row("Loading account…", Some(status.detail.clone()))),
+        }
+        let mut about = format!(
+            "{} request(s) · {} switch(es) away",
+            status.requests, status.failovers
+        );
+        if let Some(error) = &status.last_error {
+            about.push_str(&format!(" · last: {error}"));
+        }
+        rows.push(row("Status", Some(about)).child(Self::health_pill(&status.health)));
+        let toggle_id = id.to_string();
+        let remove_id = id.to_string();
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(12.))
+                .py(px(8.))
+                .child(
+                    switch("one-account-toggle", status.enabled).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.send(Command::ToggleAccount(toggle_id.clone()), None, cx);
+                        },
+                    )),
+                )
+                .child(
+                    button("one-account-remove", "Remove", ButtonKind::Danger).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.view = AccountView::Pool;
+                            this.send(
+                                Command::RemoveAccount(remove_id.clone()),
+                                Some("Account removed"),
+                                cx,
+                            );
+                        }),
+                    ),
+                ),
+        );
+        group(&status.label, None, rows)
     }
 
     fn render_home(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
@@ -1320,8 +1745,7 @@ impl RouterView {
                     ],
                 ))
             })
-            .child(self.render_account(snap, cx))
-            .child(self.render_connect(snap, cx))
+            .child(self.render_home_body(snap, cx))
     }
 
     // -----------------------------------------------------------------------
@@ -1355,6 +1779,24 @@ impl RouterView {
         }
     }
 
+    fn apply_add_account(&mut self, cx: &mut Context<Self>) {
+        let token = self.account_token_input.read(cx).value();
+        if token.trim().is_empty() {
+            self.toast("Paste a FreePi token first", cx);
+            return;
+        }
+        self.account_token_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.send(
+            Command::AddAccount {
+                label: String::new(),
+                token,
+            },
+            Some("Adding account…"),
+            cx,
+        );
+    }
+
     fn apply_webhook(&mut self, cx: &mut Context<Self>) {
         let raw = self.webhook_input.read(cx).value();
         match config::validate_discord_webhook(&raw) {
@@ -1368,6 +1810,162 @@ impl RouterView {
             }
             Err(error) => self.toast(error, cx),
         }
+    }
+
+    /// Accounts in the failover pool and the extra ports. Read-only: both lists
+    /// are edited in the config file and picked up while the app runs.
+    fn render_pool(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let mut rows: Vec<Div> = Vec::new();
+        if let Some(login) = &snap.login {
+            rows.push(self.login_group(login, cx));
+        }
+        if let Some(message) = &snap.pool_notice {
+            rows.push(notice(message.clone(), C_WARN));
+        }
+        for account in &snap.accounts {
+            let (label, tone) = match &account.health {
+                AccountHealth::Disabled => ("Disabled".to_string(), C_DIM),
+                AccountHealth::Active => ("In use".to_string(), C_GREEN),
+                AccountHealth::Ready => ("Ready".to_string(), C_MUTED),
+                AccountHealth::Cooling(left) => (
+                    format!("Resting {}", format_interval(left.as_secs().max(1))),
+                    C_WARN,
+                ),
+                AccountHealth::Rejected(left) if left.is_zero() => {
+                    ("Unusable".to_string(), C_DANGER)
+                }
+                AccountHealth::Rejected(left) => (
+                    format!("Rejected {}", format_interval(left.as_secs().max(1))),
+                    C_DANGER,
+                ),
+            };
+            let mut about = format!(
+                "{} · id {} · {} request(s) · {} switch(es) away",
+                account.detail, account.id, account.requests, account.failovers
+            );
+            if let Some(error) = &account.last_error {
+                about.push_str(&format!(" · last: {error}"));
+            }
+            let mut line = row(account.label.clone(), Some(about)).child(pill(label, tone));
+            {
+                let toggle_id = account.id.clone();
+                let remove_id = account.id.clone();
+                line = line
+                    .child(
+                        switch(
+                            SharedString::from(format!("account-toggle-{}", account.id)),
+                            account.enabled,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Command::ToggleAccount(toggle_id.clone()), None, cx);
+                        })),
+                    )
+                    .when(account.removable, |this| {
+                        this.child(
+                            button(
+                                SharedString::from(format!("account-remove-{}", account.id)),
+                                "Remove",
+                                ButtonKind::Danger,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.send(
+                                        Command::RemoveAccount(remove_id.clone()),
+                                        Some("Account removed"),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    });
+            }
+            rows.push(line);
+        }
+        if rows.is_empty() {
+            rows.push(notice("No account is signed in yet.", C_MUTED));
+        }
+        for listener in &snap.listeners {
+            let target = match &listener.account {
+                Some(id) => format!("Pinned to {id}, never switches"),
+                None => "Account pool with failover".to_string(),
+            };
+            let (label, tone) = match &listener.error {
+                Some(_) => ("Offline", C_DANGER),
+                None => ("Listening", C_GREEN),
+            };
+            rows.push(
+                row(
+                    format!("Port {}", listener.port),
+                    Some(listener.error.clone().unwrap_or(target)),
+                )
+                .child(pill(label, tone)),
+            );
+        }
+        rows.push(self.auto_switch_row(snap, cx));
+        rows.push(row(
+            "Add account",
+            Some(
+                "Sign in with the browser or paste a token. Named after its FreePi username."
+                    .to_string(),
+            ),
+        ));
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(self.account_token_input.clone()),
+                )
+                .child(
+                    button("account-add", "Add", ButtonKind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_add_account(cx))),
+                ),
+        );
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .child(
+                    button_with_icon(
+                        "account-add-browser",
+                        Some("external-link"),
+                        "Sign in with FreePi",
+                        ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send(
+                            Command::BeginAddAccountLogin,
+                            Some("Opening FreePi sign-in…"),
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(color(C_MUTED))
+                        .child("Opens freepi.ai in your browser."),
+                ),
+        );
+        group(
+            "Accounts & ports",
+            Some(format!("{} account(s)", snap.accounts.len())),
+            rows,
+        )
+        .child(caption(
+            "The main port uses the whole pool: it keeps the account that last worked and moves to the next one when FreePi answers 429 or 401. Extra ports (\"listeners\") are set in the config file and apply within seconds.",
+        ))
     }
 
     fn render_settings(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
@@ -1403,6 +2001,8 @@ impl RouterView {
                 ),
             ],
         );
+
+        let accounts = self.render_pool(snap, cx);
 
         let mut ad_rows = vec![
             row(
@@ -1587,6 +2187,7 @@ impl RouterView {
             .flex_col()
             .gap_5()
             .child(router)
+            .child(accounts)
             .child(ads)
             .child(credit_guard)
             .child(server)
@@ -1636,15 +2237,22 @@ impl Render for RouterView {
             .child(self.render_header(&snapshot, cx))
             .child(
                 div()
-                    .id(scroll_id)
+                    .flex()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px(px(14.))
-                    .py(px(14.))
-                    .child(page),
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .overflow_y_scroll()
+                            .px(px(14.))
+                            .py(px(14.))
+                            .child(page),
+                    )
+                    .child(self.render_sponsor(&snapshot, cx)),
             )
-            .child(self.render_sponsor(&snapshot, cx))
             .children(backdrop)
             .when_some(self.toast.clone(), |this, message| {
                 this.child(

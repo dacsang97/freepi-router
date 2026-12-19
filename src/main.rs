@@ -5,6 +5,7 @@ mod backend;
 mod client_install;
 mod client_setup;
 mod config;
+mod pool;
 mod proxy;
 mod text_input;
 mod ui;
@@ -56,12 +57,12 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.quit());
             text_input::init(cx);
 
-            let bounds = Bounds::centered(None, size(px(460.), px(700.)), cx);
+            let bounds = Bounds::centered(None, size(px(800.), px(540.)), cx);
             let window_backend = backend.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(380.), px(480.))),
+                    window_min_size: Some(size(px(640.), px(420.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Freepi Router".into()),
                         ..Default::default()

@@ -180,6 +180,13 @@ fn token_is_guest(token: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when `token` was minted by the server at `base_url`. A token without a
+/// usable `iss` claim belongs to production, like the primary sign-in rules.
+pub fn token_matches_origin(token: &str, base_url: &str) -> bool {
+    let issuer = token_issuer_from_jwt(token).or_else(|| origin(config::DEFAULT_BASE_URL));
+    issuer.is_some() && issuer == origin(base_url)
+}
+
 pub fn origin(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {

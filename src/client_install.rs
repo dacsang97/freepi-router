@@ -98,7 +98,7 @@ mod tests {
             format: FileFormat::Yaml,
             home_path: ".omp/agent/models.yml",
             sets: vec![(
-                vec!["providers", "freepi"],
+                crate::client_setup::key_path(["providers", "freepi"]),
                 json!({ "api": "openai-completions" }),
             )],
         }
@@ -148,7 +148,10 @@ mod tests {
         let edit = FileEdit {
             format: FileFormat::Json,
             home_path: ".pi/agent/models.json",
-            sets: vec![(vec!["providers", "freepi"], json!({}))],
+            sets: vec![(
+                crate::client_setup::key_path(["providers", "freepi"]),
+                json!({}),
+            )],
         };
         assert!(install(&edit, home.path()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
@@ -164,7 +167,10 @@ mod tests {
         let edit = FileEdit {
             format: FileFormat::Json,
             home_path: ".pi/agent/settings.json",
-            sets: vec![(vec!["defaultModel"], json!("particle"))],
+            sets: vec![(
+                crate::client_setup::key_path(["defaultModel"]),
+                json!("particle"),
+            )],
         };
         install(&edit, home.path()).unwrap();
         let text = fs::read_to_string(&path).unwrap();

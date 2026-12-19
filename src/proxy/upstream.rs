@@ -7,6 +7,7 @@
 
 use super::ProxyError;
 use crate::backend::{LogLevel, Runtime};
+use crate::pool::{AccountCtx, Scope, parse_retry_after};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use bytes::Bytes;
 use futures_util::stream::{self, BoxStream};
@@ -187,23 +188,23 @@ async fn buffer(response: reqwest::Response) -> Result<Buffered, ProxyError> {
 
 async fn send_chat(
     runtime: &Arc<Runtime>,
-    token: &str,
+    account: &AccountCtx,
     version: &str,
     body: &Value,
 ) -> Result<reqwest::Response, ProxyError> {
     let mut request = runtime
         .http()
         .post(format!("{}/v1/chat/completions", runtime.base_url()))
-        .bearer_auth(token)
+        .bearer_auth(&account.token)
         .header(CONTENT_TYPE, "application/json")
         .header("x-client-version", version)
-        .header("x-session-id", runtime.session_id())
-        .header("x-turn-id", runtime.current_turn_id())
+        .header("x-session-id", runtime.session_id_for(account))
+        .header("x-turn-id", runtime.turn_id_for(account))
         // Explicitly opt out of FreePi retaining the latest prompt/reply
         // pair for inline ads. The router serves arbitrary client
         // conversations and never forwards their text to the ad service.
         .header("x-ad-context", "none");
-    if let Some(ad_token) = runtime.take_rendered_ad_token() {
+    if let Some(ad_token) = runtime.take_ad_token_for(account) {
         request = request.header("x-freepi-ad-token", ad_token);
     }
     let request = request.json(body);
@@ -352,9 +353,16 @@ fn omit_image_inputs(body: &mut Value) -> usize {
     omitted
 }
 
+/// Send a chat request on behalf of a listener.
+///
+/// A pool listener tries accounts in order (the one that last worked first).
+/// When FreePi answers with a configured failover status (401 and 429 by
+/// default) that account rests and the same request goes to the next one. A
+/// listener pinned to one account never switches.
 pub async fn send_upstream(
     runtime: &Arc<Runtime>,
-    mut body: Value,
+    scope: &Scope,
+    body: Value,
 ) -> Result<Upstream, ProxyError> {
     if let Some(reason) = runtime.credit_pause_reason() {
         return Err(ProxyError::new(
@@ -363,14 +371,96 @@ pub async fn send_upstream(
             "credit_guard_paused",
         ));
     }
-    let Some(resolved) = runtime.token() else {
-        return Err(ProxyError::new(
-            401,
-            "No FreePi account is signed in. Sign in from the app or set FREEPI_TOKEN.",
-            "auth_error",
-        ));
-    };
-    let token = resolved.token;
+    let (candidates, resting) = runtime.candidates(scope);
+    if candidates.is_empty() {
+        if resting.is_some() && runtime.pool_all_rejected() {
+            return Err(ProxyError::new(
+                401,
+                "Every FreePi account was rejected (401). Sign in again from the app.",
+                "auth_error",
+            ));
+        }
+        if let Some(wait) = resting {
+            return Err(ProxyError::new(
+                429,
+                format!(
+                    "Every FreePi account is resting after a 429/401. Try again in {}s.",
+                    wait.as_secs().max(1)
+                ),
+                "rate_limit_error",
+            ));
+        }
+        return Err(match scope {
+            Scope::Account(id) => ProxyError::new(
+                401,
+                format!("Account \"{id}\" is not signed in, is switched off, or does not exist."),
+                "auth_error",
+            ),
+            Scope::Pool => ProxyError::new(
+                401,
+                "No FreePi account is signed in. Sign in from the app or set FREEPI_TOKEN.",
+                "auth_error",
+            ),
+        });
+    }
+    let failover_statuses = runtime.failover_statuses();
+    let can_switch = runtime.auto_switch();
+    let mut remaining = candidates.into_iter().peekable();
+    // The most useful failed answer so far, in case every account fails.
+    let mut held: Option<Upstream> = None;
+    // Accounts that failed during this request. They only start resting once
+    // the request shows the failure was theirs: another account got through,
+    // or FreePi gave an explicit wait. Otherwise one request FreePi refuses on
+    // its own (too large, say) would bench the whole pool.
+    let mut failed: Vec<(AccountCtx, u16, Option<Duration>)> = Vec::new();
+    loop {
+        let account = remaining.next().expect("at least one candidate");
+        runtime.note_account_request(&account);
+        let upstream = send_with_account(runtime, &account, body.clone()).await?;
+        let status = upstream.status();
+        if can_switch && failover_statuses.contains(&status) {
+            let retry_after = parse_retry_after(upstream.retry_after().as_deref());
+            failed.push((account, status, retry_after));
+            // A 429 tells the client to retry later; a 401 tells it to give
+            // up. When accounts disagree, report the retryable one.
+            held = Some(match held.take() {
+                Some(previous) if status == 401 && previous.status() != 401 => previous,
+                _ => upstream,
+            });
+            if remaining.peek().is_some() {
+                continue;
+            }
+            // Nobody got through.
+            for (failed_account, failed_status, wait) in &failed {
+                let probe = *failed_status != 401 && wait.is_none();
+                runtime.note_account_failover(failed_account, *failed_status, *wait, None, probe);
+            }
+            return Ok(held.take().expect("a failed answer is held"));
+        }
+        if can_switch {
+            // This account answered, so the earlier failures were theirs.
+            for (failed_account, failed_status, wait) in &failed {
+                runtime.note_account_failover(
+                    failed_account,
+                    *failed_status,
+                    *wait,
+                    Some(&account),
+                    false,
+                );
+            }
+            if status < 400 {
+                runtime.note_account_ok(&account);
+            }
+        }
+        return Ok(upstream);
+    }
+}
+
+async fn send_with_account(
+    runtime: &Arc<Runtime>,
+    account: &AccountCtx,
+    mut body: Value,
+) -> Result<Upstream, ProxyError> {
     let version = runtime.version().await;
     let mut ads_retried = false;
     let mut image_omitted_retried = false;
@@ -380,11 +470,11 @@ pub async fn send_upstream(
     let mut overload_retried = false;
 
     loop {
-        let response = send_chat(runtime, &token, &version, &body).await?;
+        let response = send_chat(runtime, account, &version, &body).await?;
         let status = response.status().as_u16();
 
         if status == 401 {
-            runtime.handle_unauthorized(resolved.source, &token);
+            runtime.handle_unauthorized_for(account);
             return Ok(Upstream::Live(response));
         }
 
@@ -393,7 +483,7 @@ pub async fn send_upstream(
             let text = String::from_utf8_lossy(&buffered.body);
             if text.contains("ads_required") && runtime.auto_ad() && !ads_retried {
                 ads_retried = true;
-                if runtime.refresh_ad_for_request().await {
+                if runtime.refresh_ad_for_request(account).await {
                     runtime.log(
                         LogLevel::Ad,
                         "Upstream asked for an ad; refreshed and retried.",
@@ -422,7 +512,7 @@ pub async fn send_upstream(
             let text = String::from_utf8_lossy(&buffered.body);
             if text.contains("concurrent_session") && !reset_retried {
                 reset_retried = true;
-                if runtime.reset_session().await {
+                if runtime.reset_session(account).await {
                     runtime.log(
                         LogLevel::Warn,
                         "Released a stale FreePi session lease and retried.",
@@ -434,7 +524,7 @@ pub async fn send_upstream(
             if text.contains("model_at_capacity") {
                 if runtime.auto_ad() && !capacity_ad_retried {
                     capacity_ad_retried = true;
-                    if runtime.refresh_ad_for_request().await {
+                    if runtime.refresh_ad_for_request(account).await {
                         continue;
                     }
                 }
