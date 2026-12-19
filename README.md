@@ -28,9 +28,9 @@ On macOS the build compiles shaders at runtime, so you don't need the Metal tool
 
 The window is a wide, short panel. It has four tabs on the left and a sponsor column on the right that stays visible on every tab.
 
-- **Home**: sign in, see your daily allowance, and copy the base URLs and API key.
-- **Clients**: ready-to-paste setup for Claude Code, Pi and Oh My Pi.
-- **Settings**: local port, API key, ad refresh, FreePi server, model catalog, config file.
+- **Home**: sign in, then pick **All accounts** or one account with the chips at the top. All accounts shows each account's credits and state with quick actions; one account shows its plan and credits and its own base URLs. The API key is shown once, at the bottom.
+- **Clients**: ready-to-paste setup for Claude Code, Pi and Oh My Pi, for all accounts or for one account.
+- **Settings**: local port, API key, accounts and ports, ad refresh, FreePi server, model catalog, config file.
 - **Log**: what the app has been doing, newest first. Prompts are never logged.
 
 The dot in the header is green when the router is listening, yellow while it starts, and red when it is offline.
@@ -64,8 +64,14 @@ Use the local API key from the app as the client's API key, not your FreePi toke
 
 ### Clients tab
 
-Pick a client and its models (the model picker searches as you type), then copy each step. Snippets contain your current port,
+Pick a client, then the account (chips under the client tiles), then optionally its models (the model picker searches as you type, sorted unlimited, free, premium), then copy each step. Snippets contain your current port,
 API key and model ids, and only configure the client; you start it yourself.
+
+Models start on **Don't set**: nothing is written for a model until you pick one, so the client keeps its own choice.
+A line under the chips says which providers or URL will be written. For Pi and Oh My Pi, **One provider per account**
+(from two accounts) writes `freepi` (all accounts) plus one `freepi-<username>` provider per account.
+Oh My Pi also has **More roles** (`slow`, `plan`, `task`, `commit`, `tiny`, `memory`, `advisor`, `vision`, `widget`),
+each left alone unless set, and each can point at another role with `@default`, `@smol`, `@slow` or `@plan`.
 
 | Client | What you copy | Where it goes |
 |---|---|---|
@@ -81,8 +87,9 @@ next to it first (`models.yml.bak-<date>-<time>`). A file it can't parse is left
 Restart the client afterwards.
 Copy the snippets again after you regenerate the API key.
 
-**Claude Code** gets two models. The main model is the default and backs the `opus` and
-`sonnet` aliases; the fast model backs `haiku` and background tasks:
+**Claude Code** can get two models. The main model is the default and backs the `opus` and
+`sonnet` aliases; the fast model backs `haiku` and background tasks. Left on **Don't set**, only the
+base URL and token are written. With both models picked:
 
 ```sh
 export ANTHROPIC_BASE_URL='http://127.0.0.1:8787'
@@ -179,6 +186,13 @@ The config file is written atomically and is readable only by you on macOS and L
 | `token` | Token from signing in through the app. Empty means use `FREEPI_TOKEN` or the CLI sign-in. |
 | `token_issuer` | Server that issued `token`. The token is not used with any other server. |
 | `signed_out` | Set by **Sign out**. While `true`, `FREEPI_TOKEN` and the CLI sign-in are ignored. |
+| `accounts` | Extra accounts: `id` (used in `/a/<id>`), `label`, `token`, `enabled`. |
+| `listeners` | Extra ports: `port` and `account` (`null` = the pool, or an account id). |
+| `auto_switch` | Retry on the next account after a failover status. On by default; adding an account turns it on. |
+| `primary_enabled` | Whether the app/env/CLI sign-in takes part in the pool. |
+| `preferred_account` | Account the pool tries first whenever it is not resting. `null` keeps the one that last worked. |
+| `failover_statuses` | Upstream statuses that make the pool switch (default `401`, `429`). |
+| `failover_cooldown_secs` | Rest after a 429 without `Retry-After` (default 60). |
 
 Environment variables:
 
@@ -191,11 +205,17 @@ Environment variables:
 ## Multiple accounts and ports
 
 Besides the primary sign-in, you can add extra FreePi accounts and extra local ports.
-In the app, use **Settings → Accounts & ports**: paste a token and click **Add**; each extra
-account also has **Disable** and **Remove**. Extra ports are set in `config.json`.
-You can also edit `config.json` directly (the running app reloads `accounts`, `listeners` and the failover
-settings within a couple of seconds; no restart needed). **Settings → Accounts & ports**
-shows each account's state and each port.
+Add an account in **Settings → Accounts & ports**: **Sign in with FreePi** opens freepi.ai in your
+browser (same code check as the main sign-in), or paste a token and click **Add**. The account is named after its
+FreePi username; one that is already in the pool is skipped with a notice. Each account has a switch to turn it
+off (it then takes no requests and shows no ad), and extra accounts can be removed.
+
+**Home → All accounts** shows which account is **In use**, with **Use now** (switch to it until it fails) and
+**Make primary** (always try it first when it is not resting) per account.
+
+Extra ports are set in `config.json`. You can also edit `config.json` directly: the running app reloads
+`accounts`, `listeners`, `auto_switch`, `primary_enabled`, `preferred_account` and the failover settings within a
+couple of seconds, no restart needed.
 
 ```json
 {
@@ -208,6 +228,9 @@ shows each account's state and each port.
     { "port": 8789, "account": "work" },
     { "port": 8790, "account": "primary" }
   ],
+  "auto_switch": true,
+  "primary_enabled": true,
+  "preferred_account": null,
   "failover_statuses": [401, 429],
   "failover_cooldown_secs": 60
 }
