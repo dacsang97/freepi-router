@@ -499,6 +499,9 @@ impl Runtime {
     ) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            // Drop idle connections before the server does, so a request never
+            // lands on a connection that was closed under it.
+            .pool_idle_timeout(Duration::from_secs(20))
             .user_agent(format!("freepi-router/{}", APP_VERSION))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -792,6 +795,27 @@ impl Runtime {
                     .order(all, |account| account.id.as_str(), preferred.as_deref())
             }
         }
+    }
+
+    pub async fn acquire_slot(&self, id: &str) -> tokio::sync::OwnedSemaphorePermit {
+        self.pool.acquire_slot(id).await
+    }
+
+    pub fn slot_busy(&self, id: &str) -> bool {
+        self.pool.slot_busy(id)
+    }
+
+    pub fn pinned_account(&self, key: u64) -> Option<String> {
+        self.pool.pinned_account(key)
+    }
+
+    pub fn pin_conversation(&self, key: u64, id: &str) {
+        self.pool.pin_conversation(key, id);
+    }
+
+    /// Time left on an account's cooldown, if it is resting.
+    pub fn cooldown_left(&self, id: &str) -> Option<Duration> {
+        self.pool.cooldown_left(id).map(|(left, _)| left)
     }
 
     pub fn session_id_for(&self, ctx: &AccountCtx) -> String {

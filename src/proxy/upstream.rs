@@ -21,8 +21,12 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(180);
 /// Error responses are buffered for retry inspection; bound that read too.
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// FreePi serves one completion per account at a time. The permit stays with
+/// the response until its body has been read or dropped.
+pub type Slot = tokio::sync::OwnedSemaphorePermit;
+
 pub enum Upstream {
-    Live(reqwest::Response),
+    Live(reqwest::Response, Slot),
     Buffered(Buffered),
 }
 
@@ -42,21 +46,21 @@ impl Buffered {
 impl Upstream {
     pub fn status(&self) -> u16 {
         match self {
-            Self::Live(response) => response.status().as_u16(),
+            Self::Live(response, _) => response.status().as_u16(),
             Self::Buffered(buffered) => buffered.status,
         }
     }
 
     pub fn content_type(&self) -> Option<String> {
         match self {
-            Self::Live(response) => header_string(response.headers(), CONTENT_TYPE.as_str()),
+            Self::Live(response, _) => header_string(response.headers(), CONTENT_TYPE.as_str()),
             Self::Buffered(buffered) => buffered.content_type.clone(),
         }
     }
 
     pub fn retry_after(&self) -> Option<String> {
         match self {
-            Self::Live(response) => header_string(response.headers(), RETRY_AFTER.as_str()),
+            Self::Live(response, _) => header_string(response.headers(), RETRY_AFTER.as_str()),
             Self::Buffered(buffered) => buffered.retry_after.clone(),
         }
     }
@@ -65,7 +69,15 @@ impl Upstream {
     /// used by the OpenAI passthrough and by the Anthropic SSE translator.
     pub fn into_byte_stream(self) -> BoxStream<'static, Result<Bytes, io::Error>> {
         match self {
-            Self::Live(response) => response.bytes_stream().map_err(io::Error::other).boxed(),
+            Self::Live(response, slot) => response
+                .bytes_stream()
+                .map_err(io::Error::other)
+                .map(move |chunk| {
+                    // Keep the slot until the stream is finished or dropped.
+                    let _held = &slot;
+                    chunk
+                })
+                .boxed(),
             Self::Buffered(buffered) => stream::once(async move { Ok(buffered.body) }).boxed(),
         }
     }
@@ -83,7 +95,7 @@ impl Upstream {
 
     pub async fn into_bytes(self) -> Result<Bytes, String> {
         match self {
-            Self::Live(response) => response
+            Self::Live(response, _slot) => response
                 .bytes()
                 .await
                 .map_err(|e| format!("Could not read the FreePi response: {e}")),
@@ -93,7 +105,7 @@ impl Upstream {
 
     pub async fn into_buffered(self) -> Result<Buffered, ProxyError> {
         match self {
-            Self::Live(response) => buffer(response).await,
+            Self::Live(response, _slot) => buffer(response).await,
             Self::Buffered(buffered) => Ok(buffered),
         }
     }
@@ -353,7 +365,39 @@ fn omit_image_inputs(body: &mut Value) -> usize {
     omitted
 }
 
+/// Identify a conversation by its opening: everything up to and including the
+/// first user message. Later turns keep that opening, so they share the key.
+/// Subagents open differently and so are separate conversations.
+/// `None` for a first turn (nothing to protect yet) or an unreadable body.
+fn conversation_key(body: &Value) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let messages = body.get("messages")?.as_array()?;
+    let first_user = messages
+        .iter()
+        .position(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for message in &messages[..=first_user] {
+        message.to_string().hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+/// A conversation that already has an assistant turn is a continuation.
+fn is_continuation(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        })
+}
+
 /// Send a chat request on behalf of a listener.
+///
+/// A conversation that has started on one account stays on it: FreePi rejects
+/// a conversation that moves between accounts. If that account is resting the
+/// client gets a 429 to retry later instead of a switch.
 ///
 /// A pool listener tries accounts in order (the one that last worked first).
 /// When FreePi answers with a configured failover status (401 and 429 by
@@ -371,7 +415,24 @@ pub async fn send_upstream(
             "credit_guard_paused",
         ));
     }
-    let (candidates, resting) = runtime.candidates(scope);
+    let (mut candidates, mut resting) = runtime.candidates(scope);
+    let conversation = conversation_key(&body);
+    if runtime.auto_switch()
+        && is_continuation(&body)
+        && let Some(key) = conversation
+        && let Some(pinned) = runtime.pinned_account(key)
+    {
+        if let Some(position) = candidates.iter().position(|a| a.id == pinned) {
+            let account = candidates.remove(position);
+            candidates = vec![account];
+        } else if let Some(wait) = runtime.cooldown_left(&pinned) {
+            candidates.clear();
+            resting = Some(wait);
+        }
+        // Pinned account gone from the config: the conversation is free again.
+    }
+    // Prefer an account that is not already serving a request (stable sort).
+    candidates.sort_by_key(|account| runtime.slot_busy(&account.id));
     if candidates.is_empty() {
         if resting.is_some() && runtime.pool_all_rejected() {
             return Err(ProxyError::new(
@@ -450,6 +511,9 @@ pub async fn send_upstream(
             }
             if status < 400 {
                 runtime.note_account_ok(&account);
+                if let Some(key) = conversation {
+                    runtime.pin_conversation(key, &account.id);
+                }
             }
         }
         return Ok(upstream);
@@ -469,13 +533,16 @@ async fn send_with_account(
     let mut reset_retried = false;
     let mut overload_retried = false;
 
+    // Wait for this account's slot; a second request would only earn a 429.
+    let slot = runtime.acquire_slot(&account.id).await;
+
     loop {
         let response = send_chat(runtime, account, &version, &body).await?;
         let status = response.status().as_u16();
 
         if status == 401 {
             runtime.handle_unauthorized_for(account);
-            return Ok(Upstream::Live(response));
+            return Ok(Upstream::Live(response, slot));
         }
 
         if status == 403 {
@@ -563,7 +630,7 @@ async fn send_with_account(
             return Ok(Upstream::Buffered(buffered));
         }
 
-        return Ok(Upstream::Live(response));
+        return Ok(Upstream::Live(response, slot));
     }
 }
 

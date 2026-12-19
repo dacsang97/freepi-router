@@ -113,9 +113,64 @@ pub struct ListenerStatus {
 pub struct Pool {
     states: Mutex<HashMap<String, AccountState>>,
     active: Mutex<Option<String>>,
+    /// Conversation key -> (account, last used). FreePi refuses a conversation
+    /// that moves between accounts, so a started conversation stays put.
+    conversations: Mutex<HashMap<u64, (String, Instant)>>,
+    /// One completion at a time per account.
+    slots: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
 }
 
+/// How long an idle conversation stays pinned to its account.
+const CONVERSATION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const CONVERSATION_MAX: usize = 10_000;
+
 impl Pool {
+    fn slot(&self, id: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+        self.slots
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone()
+    }
+
+    pub async fn acquire_slot(&self, id: &str) -> tokio::sync::OwnedSemaphorePermit {
+        self.slot(id)
+            .acquire_owned()
+            .await
+            .expect("slot semaphore is never closed")
+    }
+
+    pub fn slot_busy(&self, id: &str) -> bool {
+        self.slot(id).available_permits() == 0
+    }
+
+    pub fn pinned_account(&self, key: u64) -> Option<String> {
+        let mut map = self.conversations.lock().unwrap();
+        match map.get_mut(&key) {
+            Some((id, seen)) if seen.elapsed() < CONVERSATION_TTL => {
+                *seen = Instant::now();
+                Some(id.clone())
+            }
+            Some(_) => {
+                map.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn pin_conversation(&self, key: u64, id: &str) {
+        let mut map = self.conversations.lock().unwrap();
+        if map.len() >= CONVERSATION_MAX {
+            map.retain(|_, (_, seen)| seen.elapsed() < CONVERSATION_TTL);
+            if map.len() >= CONVERSATION_MAX {
+                map.clear();
+            }
+        }
+        map.insert(key, (id.to_string(), Instant::now()));
+    }
+
     pub fn with_state<R>(&self, id: &str, f: impl FnOnce(&mut AccountState) -> R) -> R {
         let mut states = self.states.lock().unwrap();
         f(states
@@ -176,6 +231,10 @@ impl Pool {
             .lock()
             .unwrap()
             .retain(|id, _| keep.iter().any(|k| k == id));
+        self.conversations
+            .lock()
+            .unwrap()
+            .retain(|_, (id, _)| keep.iter().any(|k| k == id));
         let mut active = self.active.lock().unwrap();
         if active.as_ref().is_some_and(|id| !keep.contains(id)) {
             *active = None;
@@ -227,6 +286,27 @@ pub fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_account_serves_one_request_at_a_time() {
+        let pool = Pool::default();
+        assert!(!pool.slot_busy("a"));
+        let held = pool.acquire_slot("a").await;
+        assert!(pool.slot_busy("a"));
+        assert!(!pool.slot_busy("b"));
+        drop(held);
+        assert!(!pool.slot_busy("a"));
+    }
+
+    #[test]
+    fn conversation_stays_pinned_and_is_forgotten_with_its_account() {
+        let pool = Pool::default();
+        assert_eq!(pool.pinned_account(7), None);
+        pool.pin_conversation(7, "b");
+        assert_eq!(pool.pinned_account(7).as_deref(), Some("b"));
+        pool.retain(&["a".to_string()]);
+        assert_eq!(pool.pinned_account(7), None);
+    }
 
     #[test]
     fn order_puts_active_first_and_skips_cooling_accounts() {
