@@ -265,6 +265,27 @@ couple of seconds, no restart needed.
   the account card still follow the primary sign-in only.
 - The local API key is the same on every port.
 
+### Two accounts side by side
+
+To run two tools at the same time, each on its own account, point each at that account's URL
+instead of the pool:
+
+| Tool | Base URL |
+|---|---|
+| Account 1 (the app sign-in) | `http://127.0.0.1:8787/a/primary/v1` |
+| Account 2 | `http://127.0.0.1:8787/a/<id>/v1` |
+
+For Pi and Oh My Pi, pick **One provider per account** in **Clients**: it writes a `freepi-<username>` provider
+for each account, so each tool or role can use its own.
+
+- The main port (`freepi`) is the pool, not "account 1": it uses whichever account is in use, which can be account 2
+  after a failover. Use `/a/primary` when you need account 1 specifically.
+- FreePi gives each account one completion at a time, so two requests on one account can hit `409 concurrent_session`
+  (the router resets the session and retries once). Separate accounts avoid that.
+- With **Auto switch** on, an account that answers 429/401 hands its request to the other one, so both tools can end up on
+  the same account for a while. Turn **Auto switch** off to keep each tool on its own account; the error then goes
+  straight to the tool.
+
 ## Security
 
 - The router listens on `127.0.0.1` only. There is no option to expose it to your network.
